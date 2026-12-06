@@ -5,10 +5,11 @@ price-time priority, built to be measured and then optimized step by step.
 Python is used for tooling: latency analysis now, WebSocket market-data
 streaming later.
 
-> Status: **v0 baseline**. Correct matching, simple standard-library data
-> structures. Every later optimization is measured against these numbers.
+> Status: **v1**. Orders live in a pre-allocated pool and are looked up
+> through a fixed-size open-addressing hash map, so the hot path makes no
+> heap allocations for orders. Measured against the v0 baseline below.
 
-## Features (v0)
+## Features
 
 - Limit and market (IOC) orders
 - Price-time priority: best price first, FIFO within a price level
@@ -16,18 +17,20 @@ streaming later.
   - same price and smaller size → reduced in place, keeps queue position
   - price change or larger size → cancel/replace, goes to the back of the queue (and may trade)
 - Depth snapshots (`depth(side, n)`) for market-data feeds
-- 22 GoogleTest cases covering matching, priority, cancel/modify and edge cases
-- Per-operation latency benchmark with percentile output and raw CSV
+- Fixed capacity with a pre-trade `BookFull` reject
+- 31 GoogleTest cases, including randomized differential and invariant tests
+- Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
 
 ```
             OrderBook
-  ┌──────────────────────────────────┐
-  │ bids_: map<Price, PriceLevel, >> │   best bid = bids_.begin()
-  │ asks_: map<Price, PriceLevel, <> │   best ask = asks_.begin()
-  │ orders_: unordered_map<Id,Order> │   O(1) lookup for cancel/modify
-  └──────────────────────────────────┘
+  ┌───────────────────────────────────┐
+  │ bids_: map<Price, PriceLevel, >>  │   best bid = bids_.begin()
+  │ asks_: map<Price, PriceLevel, <>  │   best ask = asks_.begin()
+  │ pool_: ObjectPool<Order>          │   all Order storage, allocated once
+  │ ids_:  OrderIdMap (Id -> Order*)  │   open addressing, O(1) cancel/modify lookup
+  └───────────────────────────────────┘
   PriceLevel: intrusive doubly linked FIFO of Order*  (head = oldest)
 ```
 
@@ -35,6 +38,8 @@ streaming later.
 |---|---|
 | Integer tick prices (`int64`) | Exact comparisons, no floating-point rounding |
 | Intrusive linked list per level | O(1) unlink on cancel, no per-node allocation |
+| [`ObjectPool`](include/lob/object_pool.hpp): one contiguous array plus a free-list stack | No `new`/`delete` per order. Pages are touched at startup, not on the hot path. LIFO reuse hands out cache-warm slots |
+| [`OrderIdMap`](include/lob/order_id_map.hpp): linear probing, load ≤ 0.5, Fibonacci hashing | Never rehashes, `{key, value}` share a cache line, backward-shift deletion (no tombstones), so lookups stay fast after millions of cancels |
 | Trades written to a reused vector | No allocation on the hot path after warm-up |
 | Single-threaded book | One matching thread per instrument, fed by a queue. No locks in the matcher |
 
@@ -67,29 +72,50 @@ python tools/analyze_latency.py latencies.csv --plot latency.png
 ```
 
 Workload: 1.2M pre-generated messages (55% passive adds clustered around the
-mid price, 35% cancels, 10% aggressive orders), 200k of them for warm-up.
-Every operation is timed individually.
+mid price, 35% cancels, 10% aggressive orders), 200k of them for warm-up,
+ending with about 200k resting orders. Every operation is timed on its own
+with a fenced `rdtsc` calibrated against `steady_clock`, and the timer's own
+cost (about 22 ns) is subtracted. The benchmark thread is pinned to one core
+at raised priority.
 
-### Baseline results (v0)
+### v0 → v1: object pool + open-addressing id map
 
-| op | p50 | p90 | p99 | p99.9 |
-|---|---|---|---|---|
-| add | 200 ns | 300 ns | 600 ns | 900 ns |
-| cancel | 400 ns | 600 ns | 800 ns | 1.1 µs |
-| aggress | 200 ns | 500 ns | 800 ns | 1.4 µs |
+Median of 5 runs each, with v0 and v1 run alternately to cancel out machine
+drift. All operations, in ns:
 
-Measured on Windows 11, GCC 13.2 `-O3 -march=native`, with about 200k resting
-orders. **Caveats:** the Windows `steady_clock` ticks every 100 ns, so these
-values are quantized; the next step is an `rdtsc` timer. The worst case
-(about 18 ms) comes from `unordered_map` rehashing and OS scheduling, which is
-a target for the memory-arena work below.
+| | mean | p50 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|
+| v0 (`unordered_map<Id, Order>`) | 284 | 204 | 498 | 743 | 1,013 | 17.8 ms |
+| v1 (pool + `OrderIdMap`) | 184 | 157 | 278 | 378 | 532 | 0.42 ms |
+| change | −35% | −23% | −44% | **−49%** | **−47%** | **42× lower** |
+
+Per operation (one representative run each):
+
+| op | v0 p50 / p99 / p99.9 | v1 p50 / p99 / p99.9 |
+|---|---|---|
+| add | 154 / 539 / 741 | 156 / 295 / 436 |
+| cancel | 366 / 815 / 1,020 | 208 / 427 / 582 |
+| aggress | 158 / 813 / 1,304 | 163 / 405 / 637 |
+
+**Interpretation:**
+- The ~18 ms worst case in v0 was `unordered_map` rehashing all ~10⁵ nodes
+  during an `add`. v1 never rehashes, and its remaining sub-ms spikes are OS
+  interrupts.
+- Cancel benefits most (p50 −43%): v0 frees a heap node and walks a bucket
+  chain, while v1 does a probe within one cache line plus a free-list push.
+- Median `add` barely changes. The improvement is in the tail, which is what
+  matters for a matching engine.
+
+Measured on Windows 11 (laptop, TSC 2.69 GHz), GCC 13.2 `-O3 -march=native`.
+Run-to-run variation is about ±10%. Treat these as relative results, not
+absolute claims.
 
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
-- [ ] `rdtsc`-based timing and CPU pinning for accurate tail latency
-- [ ] Pre-allocated order pool / memory arena (no `new`/rehash on the hot path)
-- [ ] Flat price-level array indexed by tick instead of `std::map`
+- [x] `rdtsc`-based timing and CPU pinning for accurate tail latency
+- [x] **v1**: pre-allocated order pool and open-addressing id map (no `new`/rehash for orders)
+- [ ] Flat price-level array indexed by tick instead of `std::map` (removes the last per-level allocation)
 - [ ] Lock-free SPSC ring buffer between gateway thread and matching thread
 - [ ] TCP order-entry gateway (binary protocol) plus end-to-end latency
 - [ ] Python WebSocket server streaming depth snapshots and trades

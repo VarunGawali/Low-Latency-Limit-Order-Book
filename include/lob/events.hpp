@@ -23,11 +23,13 @@ enum class Status : std::uint8_t {
 
 enum class RejectReason : std::uint8_t {
     None,
+    InvalidId,        // OrderId 0 is reserved
     DuplicateId,
     InvalidQuantity,
     InvalidPrice,
     UnknownOrder,
     NoLiquidity,  // market order found nothing to trade against
+    BookFull,     // order capacity reached
 };
 
 struct ExecResult {

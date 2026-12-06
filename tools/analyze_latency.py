@@ -13,34 +13,34 @@ from collections import defaultdict
 PCTS = (50, 90, 99, 99.9)
 
 
-def percentile(sorted_vals: list[int], p: float) -> int:
+def percentile(sorted_vals: list[float], p: float) -> float:
     idx = int(p / 100 * (len(sorted_vals) - 1))
     return sorted_vals[idx]
 
 
-def load(path: str) -> dict[str, list[int]]:
-    by_op: dict[str, list[int]] = defaultdict(list)
+def load(path: str) -> dict[str, list[float]]:
+    by_op: dict[str, list[float]] = defaultdict(list)
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
-            by_op[row["op"]].append(int(row["ns"]))
+            by_op[row["op"]].append(float(row["ns"]))
     by_op["all"] = [v for vals in list(by_op.values()) for v in vals]
     return by_op
 
 
-def report(by_op: dict[str, list[int]]) -> None:
+def report(by_op: dict[str, list[float]]) -> None:
     header = f"{'op':<9}{'count':>10}{'mean':>9}" + "".join(f"{'p' + str(p):>9}" for p in PCTS) + f"{'max':>10}"
     print(header)
     print("-" * len(header))
     for op in sorted(by_op, key=lambda o: (o == "all", o)):
         vals = sorted(by_op[op])
         row = f"{op:<9}{len(vals):>10}{statistics.fmean(vals):>9.0f}"
-        row += "".join(f"{percentile(vals, p):>9}" for p in PCTS)
-        row += f"{vals[-1]:>10}"
+        row += "".join(f"{percentile(vals, p):>9.0f}" for p in PCTS)
+        row += f"{vals[-1]:>10.0f}"
         print(row)
     print("(all values in nanoseconds)")
 
 
-def plot(by_op: dict[str, list[int]], out: str) -> None:
+def plot(by_op: dict[str, list[float]], out: str) -> None:
     import matplotlib.pyplot as plt  # optional dependency
 
     fig, ax = plt.subplots(figsize=(9, 5))

@@ -8,11 +8,13 @@
 // Notes on methodology (worth knowing for interviews):
 //   - Messages are pre-generated so RNG cost is not measured.
 //   - A warm-up phase fills the book and warms caches/allocators.
-//   - steady_clock::now() itself costs ~20-30ns; subtract a measured
-//     baseline (printed below) or switch to rdtsc for finer resolution.
+//   - Timing uses the CPU timestamp counter (rdtsc, fenced), calibrated
+//     against steady_clock. The cost of the timer itself is measured and
+//     subtracted from every sample.
+//   - The thread is pinned to one core with raised priority to reduce
+//     scheduler noise. Remaining spikes are mostly OS interrupts.
 //   - Tail latency (p99, p99.9, max) matters more than the mean.
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,9 +24,10 @@
 #include <vector>
 
 #include "lob/order_book.hpp"
+#include "lob/timing.hpp"
+#include "platform.hpp"
 
 using namespace lob;
-using Clock = std::chrono::steady_clock;
 
 namespace {
 
@@ -77,10 +80,10 @@ std::vector<Msg> generate(std::size_t n, std::uint64_t seed) {
     return msgs;
 }
 
-double percentile(std::vector<std::int64_t>& sorted, double p) {
+double percentile(const std::vector<double>& sorted, double p) {
     if (sorted.empty()) return 0.0;
     const std::size_t idx = static_cast<std::size_t>(p / 100.0 * static_cast<double>(sorted.size() - 1));
-    return static_cast<double>(sorted[idx]);
+    return sorted[idx];
 }
 
 }  // namespace
@@ -93,37 +96,50 @@ int main(int argc, char** argv) {
     std::printf("Generating %zu messages...\n", warmup + samples);
     const auto msgs = generate(warmup + samples, 42);
 
-    // Clock overhead baseline.
-    std::int64_t clock_ns = 0;
+    const bool pinned = bench::pin_current_thread(2);
+    const double ticks_per_ns = lob::timing::calibrate_ticks_per_ns();
+
+    // Timer overhead: median of back-to-back reads, subtracted from samples.
+    std::uint64_t overhead_ticks = 0;
     {
-        constexpr int K = 100'000;
-        auto t0 = Clock::now();
-        for (int i = 0; i < K; ++i) (void)Clock::now();
-        clock_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count() / K;
+        std::vector<std::uint64_t> d(100'000);
+        for (auto& x : d) {
+            const auto a = lob::timing::rdtsc();
+            const auto b = lob::timing::rdtsc();
+            x = b - a;
+        }
+        std::sort(d.begin(), d.end());
+        overhead_ticks = d[d.size() / 2];
     }
 
-    OrderBook book;
-    std::vector<std::int64_t> lat;
+    OrderBook book(std::size_t{1} << 20);  // >= max resting orders this workload reaches
+    std::vector<std::uint64_t> ticks;
     std::vector<Op> ops;
-    lat.reserve(samples);
+    ticks.reserve(samples);
     ops.reserve(samples);
 
     std::uint64_t sink = 0;  // prevents the optimizer from discarding work
     for (std::size_t i = 0; i < msgs.size(); ++i) {
         const Msg& m = msgs[i];
-        const auto t0 = Clock::now();
+        const auto t0 = lob::timing::rdtsc();
         ExecResult r;
         switch (m.op) {
             case Op::Add:
             case Op::Aggress: r = book.add_order(m.id, m.side, OrderType::Limit, m.price, m.qty); break;
             case Op::Cancel:  r = book.cancel_order(m.id); break;
         }
-        const auto t1 = Clock::now();
+        const auto t1 = lob::timing::rdtsc();
         sink += r.filled;
         if (i >= warmup) {
-            lat.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            ticks.push_back(t1 - t0);
             ops.push_back(m.op);
         }
+    }
+
+    std::vector<double> lat(ticks.size());
+    for (std::size_t i = 0; i < ticks.size(); ++i) {
+        const std::uint64_t t = ticks[i] > overhead_ticks ? ticks[i] - overhead_ticks : 0;
+        lat[i] = static_cast<double>(t) / ticks_per_ns;
     }
 
     {
@@ -133,20 +149,21 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < lat.size(); ++i) csv << names[static_cast<int>(ops[i])] << ',' << lat[i] << '\n';
     }
 
-    std::vector<std::int64_t> sorted = lat;
+    std::vector<double> sorted = lat;
     std::sort(sorted.begin(), sorted.end());
     double mean = 0;
-    for (auto v : sorted) mean += static_cast<double>(v);
+    for (double v : sorted) mean += v;
     mean /= static_cast<double>(sorted.size());
 
-    std::printf("\nOrderBook per-op latency (%zu samples, clock overhead ~%lld ns included)\n",
-                sorted.size(), static_cast<long long>(clock_ns));
+    std::printf("\nTSC %.3f GHz, timer overhead %.1f ns (subtracted), thread pinned: %s\n", ticks_per_ns,
+                static_cast<double>(overhead_ticks) / ticks_per_ns, pinned ? "yes" : "no");
+    std::printf("OrderBook per-op latency (%zu samples)\n", sorted.size());
     std::printf("  mean   %8.0f ns\n", mean);
     std::printf("  p50    %8.0f ns\n", percentile(sorted, 50));
     std::printf("  p90    %8.0f ns\n", percentile(sorted, 90));
     std::printf("  p99    %8.0f ns\n", percentile(sorted, 99));
     std::printf("  p99.9  %8.0f ns\n", percentile(sorted, 99.9));
-    std::printf("  max    %8lld ns\n", static_cast<long long>(sorted.back()));
+    std::printf("  max    %8.0f ns\n", sorted.back());
     std::printf("\nResting orders at end: %zu   (checksum %llu)\n", book.order_count(),
                 static_cast<unsigned long long>(sink));
     std::printf("Raw samples written to %s\n", csv_path.c_str());

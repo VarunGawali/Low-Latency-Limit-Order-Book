@@ -40,9 +40,8 @@ Quantity OrderBook::match(OrderId taker, Side taker_side, Quantity qty, Levels& 
             lvl.total_qty -= fill;
 
             if (maker->qty == 0) {
-                const OrderId maker_id = maker->id;
                 lvl.remove(maker);
-                orders_.erase(maker_id);  // invalidates `maker`
+                release(maker);
             }
         }
         if (lvl.empty()) book.erase(level_it);
@@ -53,9 +52,13 @@ Quantity OrderBook::match(OrderId taker, Side taker_side, Quantity qty, Levels& 
 ExecResult OrderBook::add_order(OrderId id, Side side, OrderType type, Price price, Quantity qty) {
     trades_.clear();
 
+    if (id == OrderIdMap::kEmpty) return reject(RejectReason::InvalidId);
     if (qty == 0) return reject(RejectReason::InvalidQuantity);
     if (type == OrderType::Limit && price <= 0) return reject(RejectReason::InvalidPrice);
-    if (orders_.count(id) != 0) return reject(RejectReason::DuplicateId);
+    if (ids_.find(id) != nullptr) return reject(RejectReason::DuplicateId);
+    // Conservative capacity check: done before matching, so a full book
+    // rejects even orders that would have filled completely.
+    if (type == OrderType::Limit && pool_.available() == 0) return reject(RejectReason::BookFull);
 
     const bool is_market = type == OrderType::Market;
     Quantity remaining;
@@ -81,24 +84,24 @@ ExecResult OrderBook::add_order(OrderId id, Side side, OrderType type, Price pri
 ExecResult OrderBook::cancel_order(OrderId id) {
     trades_.clear();
 
-    auto it = orders_.find(id);
-    if (it == orders_.end()) return reject(RejectReason::UnknownOrder);
+    Order* o = ids_.find(id);
+    if (o == nullptr) return reject(RejectReason::UnknownOrder);
 
-    const Quantity open_qty = it->second.qty;
-    unlink(it->second);
-    orders_.erase(it);
+    const Quantity open_qty = o->qty;
+    unlink(*o);
+    release(o);
     return {Status::Cancelled, RejectReason::None, 0, open_qty};
 }
 
 ExecResult OrderBook::modify_order(OrderId id, Price new_price, Quantity new_qty) {
     trades_.clear();
 
-    auto it = orders_.find(id);
-    if (it == orders_.end()) return reject(RejectReason::UnknownOrder);
+    Order* found = ids_.find(id);
+    if (found == nullptr) return reject(RejectReason::UnknownOrder);
     if (new_qty == 0) return reject(RejectReason::InvalidQuantity);  // use cancel_order instead
     if (new_price <= 0) return reject(RejectReason::InvalidPrice);
 
-    Order& o = it->second;
+    Order& o = *found;
 
     // Fast path: pure size reduction keeps the order's place in the queue.
     if (new_price == o.price && new_qty <= o.qty) {
@@ -110,17 +113,15 @@ ExecResult OrderBook::modify_order(OrderId id, Price new_price, Quantity new_qty
     // Cancel + replace: goes to the back of the queue at the new price.
     const Side side = o.side;
     unlink(o);
-    orders_.erase(it);
+    release(found);
     return add_order(id, side, OrderType::Limit, new_price, new_qty);
 }
 
 void OrderBook::rest(OrderId id, Side side, Price price, Quantity qty) {
-    Order& o = orders_[id];
-    o.id    = id;
-    o.side  = side;
-    o.price = price;
-    o.qty   = qty;
-    o.seq   = next_seq_++;
+    Order* slot = pool_.allocate();  // non-null: checked in add_order
+    *slot = Order{id, side, price, qty, next_seq_++, nullptr, nullptr, nullptr};
+    ids_.insert(id, slot);
+    Order& o = *slot;
 
     auto place = [&](auto& levels) {
         auto [lvl_it, inserted] = levels.try_emplace(price);
@@ -128,6 +129,11 @@ void OrderBook::rest(OrderId id, Side side, Price price, Quantity qty) {
         lvl_it->second.push_back(&o);
     };
     if (side == Side::Buy) place(bids_); else place(asks_);
+}
+
+void OrderBook::release(Order* o) {
+    ids_.erase(o->id);
+    pool_.deallocate(o);
 }
 
 void OrderBook::unlink(Order& o) {

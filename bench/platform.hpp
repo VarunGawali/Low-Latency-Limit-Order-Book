@@ -35,4 +35,14 @@ inline bool pin_current_thread(unsigned core) {
 #endif
 }
 
+// Raise the whole process's scheduling class (Windows HIGH_PRIORITY_CLASS,
+// no admin rights needed) so ordinary processes preempt it less often.
+inline bool raise_process_priority() {
+#if defined(_WIN32)
+    return SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) != 0;
+#else
+    return false;
+#endif
+}
+
 }  // namespace bench

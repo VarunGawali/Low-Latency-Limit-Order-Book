@@ -50,7 +50,7 @@ if(LOB_BUILD_TESTS)
 
   enable_testing()
   add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp tests/test_price_ladder.cpp
-                           tests/test_spsc_ring.cpp)
+                           tests/test_spsc_ring.cpp tests/test_pipeline.cpp)
   target_link_libraries(lob_tests PRIVATE lob GTest::gtest_main Threads::Threads)
   include(GoogleTest)
   gtest_discover_tests(lob_tests)
@@ -63,4 +63,7 @@ if(LOB_BUILD_BENCH)
 
   add_executable(lob_bench_spsc bench/bench_spsc.cpp)
   target_link_libraries(lob_bench_spsc PRIVATE lob Threads::Threads)
+
+  add_executable(lob_bench_pipeline bench/bench_pipeline.cpp)
+  target_link_libraries(lob_bench_pipeline PRIVATE lob Threads::Threads)
 endif()

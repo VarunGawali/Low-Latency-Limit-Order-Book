@@ -19,8 +19,9 @@ streaming later.
   - price change or larger size → cancel/replace, goes to the back of the queue (and may trade)
 - Depth snapshots (`depth(side, n)`) for market-data feeds
 - Fixed capacity and price band (`BookConfig`), with pre-trade `BookFull` / `InvalidPrice` rejects
-- Lock-free SPSC ring buffer for passing messages between threads (gateway → matching engine)
-- 46 GoogleTest cases, including randomized differential and invariant tests
+- Lock-free SPSC ring buffer for passing messages between threads
+- Threaded pipeline: gateway → matching engine → publisher, connected by SPSC rings, with per-stage latency tracing
+- 52 GoogleTest cases, including randomized differential and invariant tests
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -193,6 +194,73 @@ indices on separate cache lines, and a 5M-message two-thread stress test (run
 available on MinGW, so running the stress test under TSan on Linux is a
 to-do.
 
+## Threaded pipeline: gateway → engine → publisher
+
+```
+gateway thread ──SpscRing<Command>──▶ engine thread ──SpscRing<Event>──▶ publisher thread
+   (CPU 2)                              (CPU 4)                           (CPU 6)
+```
+
+- [`MatchingEngine`](include/lob/matching_engine.hpp) owns the `OrderBook`
+  and is the only thread that touches it. `process()` turns one
+  [`Command`](include/lob/messages.hpp) into zero or more `Trade` events
+  followed by exactly one `Exec` report. `run()` is the spin loop between the
+  two rings. It applies backpressure (waits) when the outbound ring is full,
+  never drops events, and drains the inbound ring before stopping.
+- Messages are fixed-size and trivially copyable (32-byte commands, 80-byte
+  events), so a ring slot copy is a `memcpy`.
+- Tested by running 200k commands through real threads and tiny 64-slot rings
+  (constant backpressure on both hops) and checking that the event stream
+  matches single-threaded processing **field for field**. The test passed 30
+  repeats in a row.
+
+```bash
+./build/lob_bench_pipeline [gateway_cpu engine_cpu publisher_cpu] [--high-priority]
+```
+
+The gateway replays the shared order flow at a fixed rate (or floods it), and
+three `rdtsc` stamps per command give a per-stage breakdown. The TSC is
+synchronized across cores on modern x86, and no run produced a negative
+cross-core delta.
+
+Paced at 1M commands/s, process priority HIGH, in ns:
+
+| stage | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|
+| hop in (gateway → engine) | 279 | 352 | 28,002 | 112,954 |
+| match (book + event emission) | 202 | 391 | 496 | 670 |
+| hop out (engine → publisher) | 291 | 347 | 3,568 | 53,948 |
+| **end-to-end** | **802** | **1,023** | 41,085 | 115,514 |
+
+Maximum sustained throughput (flood): **about 2.7M commands/s**, limited by
+the engine. Each command costs about 200 ns of matching plus about 170 ns of
+cross-core queue traffic on the engine's side.
+
+**What this shows:**
+- **The median is dominated by communication, not matching.** Two cross-core
+  hops (about 280 ns each) cost more than the order book work (about 200 ns).
+  Placing threads on cores that share cache, or merging stages, matters more
+  than further tuning the book.
+- **The tail is the operating system.** Matching p99 stays around 500 ns, but
+  end-to-end p99 is tens of µs. The benchmark's diagnostics show why:
+  - the gateway thread logs thousands of late sends (descheduled for up to
+    about 700 µs, then bursting to catch up)
+  - the engine almost never stalls (≤ 6 gaps over 20 µs per run)
+  - one OS hiccup delays *every* command queued behind it, which is why a
+    pipeline's tail is much worse than the per-operation numbers suggest
+- **Process priority helps a lot:** across runs, end-to-end p99 is
+  40–480 µs at normal priority and 28–73 µs at `HIGH_PRIORITY_CLASS`.
+  Outbound-hop p99 drops about 10×.
+- **Measurement note:** the SPSC ping-pong benchmark above is closed-loop, so
+  a stall only delays one sample there ("coordinated omission"). This
+  open-loop, paced benchmark exposes stalls. Latency here is measured from the
+  *actual* send time, so gateway stalls are counted separately as late sends,
+  not folded into end-to-end latency.
+
+Production systems remove most of this tail with dedicated cores (Linux
+`isolcpus`/`nohz_full`, IRQ affinity, real-time scheduling). None of that is
+available on a Windows laptop, so these tail numbers are an upper bound.
+
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
@@ -200,7 +268,8 @@ to-do.
 - [x] **v1**: pre-allocated order pool and open-addressing id map (no `new`/rehash for orders)
 - [x] **v2**: flat price-level array plus two-level bitmap instead of `std::map` (no allocation on any path)
 - [x] Lock-free SPSC ring buffer, benchmarked against a mutex-guarded ring
-- [ ] Wire the ring into a threaded pipeline: gateway thread → SPSC → matching thread → SPSC → publisher, with end-to-end latency
+- [x] Threaded pipeline: gateway → SPSC → matching engine → SPSC → publisher, with per-stage latency tracing
+- [ ] Re-run the pipeline on Linux with isolated cores to separate OS jitter from engine latency
 - [ ] TCP order-entry gateway (binary protocol) plus end-to-end latency
 - [ ] Python WebSocket server streaming depth snapshots and trades
 - [ ] `perf stat` cache-miss profiling (Linux) before and after each optimization

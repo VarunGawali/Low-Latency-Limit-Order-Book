@@ -8,26 +8,14 @@ namespace {
 
 ExecResult reject(RejectReason r) { return {Status::Rejected, r, 0, 0}; }
 
-template <class Levels>
-std::vector<LevelView> collect_depth(const Levels& levels, std::size_t max_levels) {
-    std::vector<LevelView> out;
-    out.reserve(std::min(max_levels, levels.size()));
-    for (const auto& [price, lvl] : levels) {
-        if (out.size() == max_levels) break;
-        out.push_back({price, lvl.total_qty, lvl.count});
-    }
-    return out;
-}
-
 }  // namespace
 
 // Walk the opposite side from the best price outward, filling against the
 // oldest order at each level first. Returns the quantity left unfilled.
-template <class Levels, class Crosses>
-Quantity OrderBook::match(OrderId taker, Side taker_side, Quantity qty, Levels& book, Crosses crosses) {
+template <class Crosses>
+Quantity OrderBook::match(OrderId taker, Side taker_side, Quantity qty, BookSide& book, Crosses crosses) {
     while (qty > 0 && !book.empty()) {
-        auto level_it = book.begin();
-        PriceLevel& lvl = level_it->second;
+        PriceLevel& lvl = book.best_level();
         if (!crosses(lvl.price)) break;
 
         while (qty > 0 && !lvl.empty()) {
@@ -44,7 +32,7 @@ Quantity OrderBook::match(OrderId taker, Side taker_side, Quantity qty, Levels& 
                 release(maker);
             }
         }
-        if (lvl.empty()) book.erase(level_it);
+        if (lvl.empty()) book.level_deactivated(lvl.price);
     }
     return qty;
 }
@@ -54,7 +42,7 @@ ExecResult OrderBook::add_order(OrderId id, Side side, OrderType type, Price pri
 
     if (id == OrderIdMap::kEmpty) return reject(RejectReason::InvalidId);
     if (qty == 0) return reject(RejectReason::InvalidQuantity);
-    if (type == OrderType::Limit && price <= 0) return reject(RejectReason::InvalidPrice);
+    if (type == OrderType::Limit && !bids_.in_band(price)) return reject(RejectReason::InvalidPrice);
     if (ids_.find(id) != nullptr) return reject(RejectReason::DuplicateId);
     // Conservative capacity check: done before matching, so a full book
     // rejects even orders that would have filled completely.
@@ -99,7 +87,9 @@ ExecResult OrderBook::modify_order(OrderId id, Price new_price, Quantity new_qty
     Order* found = ids_.find(id);
     if (found == nullptr) return reject(RejectReason::UnknownOrder);
     if (new_qty == 0) return reject(RejectReason::InvalidQuantity);  // use cancel_order instead
-    if (new_price <= 0) return reject(RejectReason::InvalidPrice);
+    // Validate before touching the book: a rejected modify must leave the
+    // original order resting untouched.
+    if (!bids_.in_band(new_price)) return reject(RejectReason::InvalidPrice);
 
     Order& o = *found;
 
@@ -118,17 +108,15 @@ ExecResult OrderBook::modify_order(OrderId id, Price new_price, Quantity new_qty
 }
 
 void OrderBook::rest(OrderId id, Side side, Price price, Quantity qty) {
-    Order* slot = pool_.allocate();  // non-null: checked in add_order
-    *slot = Order{id, side, price, qty, next_seq_++, nullptr, nullptr, nullptr};
-    ids_.insert(id, slot);
-    Order& o = *slot;
+    Order* o = pool_.allocate();  // non-null: checked in add_order
+    *o = Order{id, side, price, qty, next_seq_++, nullptr, nullptr, nullptr};
+    ids_.insert(id, o);
 
-    auto place = [&](auto& levels) {
-        auto [lvl_it, inserted] = levels.try_emplace(price);
-        if (inserted) lvl_it->second.price = price;
-        lvl_it->second.push_back(&o);
-    };
-    if (side == Side::Buy) place(bids_); else place(asks_);
+    BookSide& book = side_of(side);
+    PriceLevel& lvl = book.at(price);
+    const bool was_empty = lvl.empty();
+    lvl.push_back(o);
+    if (was_empty) book.level_activated(price);
 }
 
 void OrderBook::release(Order* o) {
@@ -139,32 +127,31 @@ void OrderBook::release(Order* o) {
 void OrderBook::unlink(Order& o) {
     PriceLevel* lvl = o.level;
     lvl->remove(&o);
-    if (lvl->empty()) {
-        if (o.side == Side::Buy) bids_.erase(o.price); else asks_.erase(o.price);
-    }
+    if (lvl->empty()) side_of(o.side).level_deactivated(o.price);
 }
 
 std::optional<Price> OrderBook::best_bid() const {
     if (bids_.empty()) return std::nullopt;
-    return bids_.begin()->first;
+    return bids_.best_price();
 }
 
 std::optional<Price> OrderBook::best_ask() const {
     if (asks_.empty()) return std::nullopt;
-    return asks_.begin()->first;
+    return asks_.best_price();
 }
 
 Quantity OrderBook::volume_at(Side side, Price price) const {
-    if (side == Side::Buy) {
-        auto it = bids_.find(price);
-        return it == bids_.end() ? 0 : it->second.total_qty;
-    }
-    auto it = asks_.find(price);
-    return it == asks_.end() ? 0 : it->second.total_qty;
+    const BookSide& book = side == Side::Buy ? bids_ : asks_;
+    return book.in_band(price) ? book.at(price).total_qty : 0;
 }
 
 std::vector<LevelView> OrderBook::depth(Side side, std::size_t max_levels) const {
-    return side == Side::Buy ? collect_depth(bids_, max_levels) : collect_depth(asks_, max_levels);
+    std::vector<LevelView> out;
+    const BookSide& book = side == Side::Buy ? bids_ : asks_;
+    book.for_each_level(max_levels, [&](const PriceLevel& lvl) {
+        out.push_back({lvl.price, lvl.total_qty, lvl.count});
+    });
+    return out;
 }
 
 }  // namespace lob

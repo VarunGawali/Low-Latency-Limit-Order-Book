@@ -98,12 +98,12 @@ TEST(OrderIdMap, MatchesReferenceUnderRandomChurn) {
 // ---------- OrderBook capacity ----------
 
 TEST(OrderBookCapacity, RejectsReservedIdZero) {
-    OrderBook book(4);
+    OrderBook book(BookConfig{.max_orders = 4});
     EXPECT_EQ(book.add_order(0, Side::Buy, OrderType::Limit, 100, 1).reason, RejectReason::InvalidId);
 }
 
 TEST(OrderBookCapacity, RejectsWhenFullAndRecoversAfterCancel) {
-    OrderBook book(2);
+    OrderBook book(BookConfig{.max_orders = 2});
     EXPECT_EQ(book.add_order(1, Side::Buy, OrderType::Limit, 100, 1).status, Status::Accepted);
     EXPECT_EQ(book.add_order(2, Side::Buy, OrderType::Limit, 99, 1).status, Status::Accepted);
     EXPECT_EQ(book.add_order(3, Side::Buy, OrderType::Limit, 98, 1).reason, RejectReason::BookFull);
@@ -112,7 +112,7 @@ TEST(OrderBookCapacity, RejectsWhenFullAndRecoversAfterCancel) {
 }
 
 TEST(OrderBookCapacity, FilledOrdersReturnSlotsToPool) {
-    OrderBook book(1);
+    OrderBook book(BookConfig{.max_orders = 1});
     for (OrderId id = 1; id <= 1000; id += 2) {
         ASSERT_EQ(book.add_order(id, Side::Sell, OrderType::Limit, 100, 5).status, Status::Accepted);
         ASSERT_EQ(book.add_order(id + 1, Side::Buy, OrderType::Market, 0, 5).status, Status::Filled);
@@ -123,7 +123,7 @@ TEST(OrderBookCapacity, FilledOrdersReturnSlotsToPool) {
 // Random message stream; after every step the book's aggregate views must
 // agree with its order count, and the book must never be crossed.
 TEST(OrderBookCapacity, InvariantsHoldUnderRandomFlow) {
-    OrderBook book(4096);
+    OrderBook book(BookConfig{.max_orders = 4096});
     std::mt19937_64 rng(11);
     std::vector<OrderId> ids;
     OrderId next = 1;

@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
         overhead_ticks = d[d.size() / 2];
     }
 
-    OrderBook book(std::size_t{1} << 20);  // >= max resting orders this workload reaches
+    OrderBook book(BookConfig{.max_orders = std::size_t{1} << 20});  // >= max resting orders this workload reaches
     std::vector<std::uint64_t> ticks;
     std::vector<Op> ops;
     ticks.reserve(samples);

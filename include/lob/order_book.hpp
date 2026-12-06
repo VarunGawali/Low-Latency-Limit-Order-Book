@@ -1,11 +1,10 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
-#include <map>
 #include <optional>
 #include <vector>
 
+#include "lob/book_side.hpp"
 #include "lob/events.hpp"
 #include "lob/object_pool.hpp"
 #include "lob/order.hpp"
@@ -16,25 +15,35 @@ namespace lob {
 
 // Single-instrument limit order book with price-time priority matching.
 //
-// v1 design:
-//   - bids/asks: std::map<Price, PriceLevel>, best price at begin()
+// v2 design:
+//   - bids/asks: BookSide, a flat array with one PriceLevel per tick in a fixed
+//     price band, plus a bitmap of non-empty levels to find the next best price
 //   - orders live in a fixed-capacity ObjectPool (allocated once at startup)
 //   - order lookup: OrderIdMap, an open-addressing table sized up front, so
 //     no rehashing and no per-order heap allocation
 //   - trades from the most recent call go into a reused vector (no per-call
 //     allocation after warm-up)
 //
-// Capacity is fixed at construction. When the book holds max_orders resting
-// orders, new orders are rejected with RejectReason::BookFull (a pre-trade
-// capacity check, like an exchange's per-session order limit).
+// Capacity and price band are fixed at construction. Limit prices outside
+// [min_price, max_price] are rejected with InvalidPrice. When the book holds
+// max_orders resting orders, new orders are rejected with BookFull (a
+// pre-trade capacity check, like an exchange's per-session order limit).
 //
 // Not thread-safe by design: the intended architecture runs one matching
 // thread per book, fed through an SPSC queue (see README roadmap).
+struct BookConfig {
+    Price       min_price  = 1;
+    Price       max_price  = Price{1} << 17;       // 131,072 ticks per side (4 MB)
+    std::size_t max_orders = std::size_t{1} << 16;
+};
+
 class OrderBook {
 public:
-    static constexpr std::size_t kDefaultCapacity = std::size_t{1} << 16;
-
-    explicit OrderBook(std::size_t max_orders = kDefaultCapacity) : pool_(max_orders), ids_(max_orders) {
+    explicit OrderBook(const BookConfig& cfg = {})
+        : bids_(Side::Buy, cfg.min_price, cfg.max_price),
+          asks_(Side::Sell, cfg.min_price, cfg.max_price),
+          pool_(cfg.max_orders),
+          ids_(cfg.max_orders) {
         trades_.reserve(64);
     }
 
@@ -58,18 +67,17 @@ public:
     bool contains(OrderId id) const noexcept { return ids_.find(id) != nullptr; }
 
 private:
-    using Bids = std::map<Price, PriceLevel, std::greater<Price>>;
-    using Asks = std::map<Price, PriceLevel, std::less<Price>>;
+    template <class Crosses>
+    Quantity match(OrderId taker, Side taker_side, Quantity qty, BookSide& book, Crosses crosses);
 
-    template <class Levels, class Crosses>
-    Quantity match(OrderId taker, Side taker_side, Quantity qty, Levels& book, Crosses crosses);
+    BookSide& side_of(Side s) noexcept { return s == Side::Buy ? bids_ : asks_; }
 
     void rest(OrderId id, Side side, Price price, Quantity qty);
     void unlink(Order& o);
     void release(Order* o);
 
-    Bids bids_;
-    Asks asks_;
+    BookSide bids_;
+    BookSide asks_;
     ObjectPool<Order> pool_;
     OrderIdMap ids_;
     std::vector<Trade> trades_;

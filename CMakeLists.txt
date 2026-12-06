@@ -47,7 +47,7 @@ if(LOB_BUILD_TESTS)
   FetchContent_MakeAvailable(googletest)
 
   enable_testing()
-  add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp)
+  add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp tests/test_price_ladder.cpp)
   target_link_libraries(lob_tests PRIVATE lob GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(lob_tests)

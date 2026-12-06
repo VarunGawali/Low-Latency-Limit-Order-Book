@@ -5,9 +5,10 @@ price-time priority, built to be measured and then optimized step by step.
 Python is used for tooling: latency analysis now, WebSocket market-data
 streaming later.
 
-> Status: **v1**. Orders live in a pre-allocated pool and are looked up
-> through a fixed-size open-addressing hash map, so the hot path makes no
-> heap allocations for orders. Measured against the v0 baseline below.
+> Status: **v2**. Price levels live in a flat per-tick array, orders in a
+> pre-allocated pool, and order lookup goes through a fixed-size
+> open-addressing hash map, so placing, matching and cancelling never touch
+> the heap. Each version is benchmarked against the previous one below.
 
 ## Features
 
@@ -17,8 +18,8 @@ streaming later.
   - same price and smaller size → reduced in place, keeps queue position
   - price change or larger size → cancel/replace, goes to the back of the queue (and may trade)
 - Depth snapshots (`depth(side, n)`) for market-data feeds
-- Fixed capacity with a pre-trade `BookFull` reject
-- 31 GoogleTest cases, including randomized differential and invariant tests
+- Fixed capacity and price band (`BookConfig`), with pre-trade `BookFull` / `InvalidPrice` rejects
+- 41 GoogleTest cases, including randomized differential and invariant tests
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -26,8 +27,8 @@ streaming later.
 ```
             OrderBook
   ┌───────────────────────────────────┐
-  │ bids_: map<Price, PriceLevel, >>  │   best bid = bids_.begin()
-  │ asks_: map<Price, PriceLevel, <>  │   best ask = asks_.begin()
+  │ bids_: BookSide                   │   PriceLevel[tick] + bitmap, cached best
+  │ asks_: BookSide                   │   (same, best = lowest)
   │ pool_: ObjectPool<Order>          │   all Order storage, allocated once
   │ ids_:  OrderIdMap (Id -> Order*)  │   open addressing, O(1) cancel/modify lookup
   └───────────────────────────────────┘
@@ -38,17 +39,21 @@ streaming later.
 |---|---|
 | Integer tick prices (`int64`) | Exact comparisons, no floating-point rounding |
 | Intrusive linked list per level | O(1) unlink on cancel, no per-node allocation |
+| [`BookSide`](include/lob/book_side.hpp): flat array, one level per tick in a fixed price band | O(1) level access, no allocation when a new price appears, neighbouring prices share cache lines. Costs 4 MB per side for 2^17 ticks, and out-of-band prices are rejected (like exchange price bands) |
+| [`LevelBitmap`](include/lob/level_bitmap.hpp): two-level bitmap of non-empty levels | When the best level empties, the next one is found with `tzcnt`/`lzcnt` and a scan of at most 32 summary words, with no tree |
 | [`ObjectPool`](include/lob/object_pool.hpp): one contiguous array plus a free-list stack | No `new`/`delete` per order. Pages are touched at startup, not on the hot path. LIFO reuse hands out cache-warm slots |
 | [`OrderIdMap`](include/lob/order_id_map.hpp): linear probing, load ≤ 0.5, Fibonacci hashing | Never rehashes, `{key, value}` share a cache line, backward-shift deletion (no tombstones), so lookups stay fast after millions of cancels |
 | Trades written to a reused vector | No allocation on the hot path after warm-up |
 | Single-threaded book | One matching thread per instrument, fed by a queue. No locks in the matcher |
 
-| Operation | Complexity (v0) |
-|---|---|
-| Add (no cross) | O(log L), where L = number of price levels |
-| Cancel | O(1) lookup + O(log L) if the level becomes empty |
-| Match | O(log L + fills) |
-| Best bid/ask | O(1) |
+| Operation | v0 (`std::map`) | v2 (flat ladder) |
+|---|---|---|
+| Add (no cross) | O(log L) | O(1) |
+| Cancel | O(1) + O(log L) if the level empties | O(1) + O(B/4096) bitmap scan if the best level empties |
+| Match | O(log L + fills) | O(levels crossed + fills) |
+| Best bid/ask | O(1) | O(1) |
+
+L = number of active price levels, B = band width in ticks.
 
 ## Build
 
@@ -106,16 +111,47 @@ Per operation (one representative run each):
 - Median `add` barely changes. The improvement is in the tail, which is what
   matters for a matching engine.
 
+### v1 → v2: flat price-level array
+
+Same method (median of 5 alternating runs), all operations, in ns:
+
+| | mean | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| v1 (`std::map` levels) | 175 | 153 | 278 | 380 | 536 |
+| v2 (flat ladder + bitmap) | 165 | 147 | 263 | 355 | 490 |
+| change | −6% | −4% | −5% | −7% | −9% |
+
+Per operation (one representative run each), p50 / p99 / p99.9:
+
+| op | v1 | v2 |
+|---|---|---|
+| add | 138 / 286 / 437 | 141 / 278 / 412 |
+| cancel | 239 / 435 / 593 | 182 / 388 / 531 |
+| aggress | 145 / 409 / 633 | 146 / 331 / 478 |
+
+**Why the gain is modest:** in this workload only about 100–200 price levels
+are active, clustered around the mid price, so v1's `std::map` was a shallow,
+cache-hot tree (about 7 levels deep). The flat array mainly helps operations
+that create or delete levels: cancels that empty a level (p50 −24%) and
+aggressive orders that sweep levels (p99 −19%). Adds that join an existing
+level barely change. The structural benefit is that **no operation allocates
+any more**, so latency no longer depends on the state of the heap.
+
+The remaining cost is mostly cache misses: about 200k resting orders (one
+64-byte cache line each, about 13 MB) plus a 32 MB id table don't fit in cache. Measuring that
+with hardware counters is the next step.
+
 Measured on Windows 11 (laptop, TSC 2.69 GHz), GCC 13.2 `-O3 -march=native`.
-Run-to-run variation is about ±10%. Treat these as relative results, not
-absolute claims.
+Run-to-run variation is about ±10%, which is about the size of the v1 → v2
+change, so the per-operation differences above are the more reliable signal.
+Treat all of these as relative results, not absolute claims.
 
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
 - [x] `rdtsc`-based timing and CPU pinning for accurate tail latency
 - [x] **v1**: pre-allocated order pool and open-addressing id map (no `new`/rehash for orders)
-- [ ] Flat price-level array indexed by tick instead of `std::map` (removes the last per-level allocation)
+- [x] **v2**: flat price-level array plus two-level bitmap instead of `std::map` (no allocation on any path)
 - [ ] Lock-free SPSC ring buffer between gateway thread and matching thread
 - [ ] TCP order-entry gateway (binary protocol) plus end-to-end latency
 - [ ] Python WebSocket server streaming depth snapshots and trades

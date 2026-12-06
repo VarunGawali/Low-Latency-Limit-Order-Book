@@ -32,6 +32,8 @@ add_library(lob src/order_book.cpp)
 target_include_directories(lob PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lob PUBLIC lob_options)
 
+find_package(Threads REQUIRED)
+
 add_executable(lob_demo src/main.cpp)
 target_link_libraries(lob_demo PRIVATE lob)
 
@@ -47,8 +49,9 @@ if(LOB_BUILD_TESTS)
   FetchContent_MakeAvailable(googletest)
 
   enable_testing()
-  add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp tests/test_price_ladder.cpp)
-  target_link_libraries(lob_tests PRIVATE lob GTest::gtest_main)
+  add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp tests/test_price_ladder.cpp
+                           tests/test_spsc_ring.cpp)
+  target_link_libraries(lob_tests PRIVATE lob GTest::gtest_main Threads::Threads)
   include(GoogleTest)
   gtest_discover_tests(lob_tests)
 endif()
@@ -57,4 +60,7 @@ endif()
 if(LOB_BUILD_BENCH)
   add_executable(lob_bench bench/bench_order_book.cpp)
   target_link_libraries(lob_bench PRIVATE lob)
+
+  add_executable(lob_bench_spsc bench/bench_spsc.cpp)
+  target_link_libraries(lob_bench_spsc PRIVATE lob Threads::Threads)
 endif()

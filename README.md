@@ -19,7 +19,8 @@ streaming later.
   - price change or larger size → cancel/replace, goes to the back of the queue (and may trade)
 - Depth snapshots (`depth(side, n)`) for market-data feeds
 - Fixed capacity and price band (`BookConfig`), with pre-trade `BookFull` / `InvalidPrice` rejects
-- 41 GoogleTest cases, including randomized differential and invariant tests
+- Lock-free SPSC ring buffer for passing messages between threads (gateway → matching engine)
+- 46 GoogleTest cases, including randomized differential and invariant tests
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -45,6 +46,7 @@ streaming later.
 | [`OrderIdMap`](include/lob/order_id_map.hpp): linear probing, load ≤ 0.5, Fibonacci hashing | Never rehashes, `{key, value}` share a cache line, backward-shift deletion (no tombstones), so lookups stay fast after millions of cancels |
 | Trades written to a reused vector | No allocation on the hot path after warm-up |
 | Single-threaded book | One matching thread per instrument, fed by a queue. No locks in the matcher |
+| [`SpscRing`](include/lob/spsc_ring.hpp): lock-free single-producer/single-consumer queue | Feeds that matching thread. Plain loads and stores with acquire/release ordering, no CAS. Indices on separate cache lines, and each side caches the other's index |
 
 | Operation | v0 (`std::map`) | v2 (flat ladder) |
 |---|---|---|
@@ -146,13 +148,59 @@ Run-to-run variation is about ±10%, which is about the size of the v1 → v2
 change, so the per-operation differences above are the more reliable signal.
 Treat all of these as relative results, not absolute claims.
 
+## Inter-thread queue: lock-free SPSC vs. mutex
+
+```bash
+./build/lob_bench_spsc 2 4      # producer CPU, consumer CPU
+```
+
+[`SpscRing`](include/lob/spsc_ring.hpp) is compared against
+[`MutexRing`](bench/mutex_ring.hpp): the same ring buffer, storage and API,
+with every operation taking a `std::mutex`. Any difference comes purely from
+synchronization. Setup: a 4096-slot ring of 32-byte messages, two
+busy-spinning threads pinned to different physical P-cores.
+
+- **Throughput:** the producer floods 20M messages (median of 3).
+- **Latency:** 1M ping-pongs over two queues. One-way latency is half the
+  round trip, timed with `rdtsc` on one core, so no cross-core clock sync is
+  needed.
+
+Median of 3 runs on CPUs 2 → 4:
+
+| | throughput | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| mutex | 5.6 M msg/s | 781 ns | 1,193 ns | 3,750 ns | 10.9 µs |
+| **SPSC (lock-free)** | **14.1 M msg/s** | **260 ns** | **298 ns** | **317 ns** | 1.5 µs |
+| improvement | 2.5× | 3× | 4× | **12×** | 7× |
+
+**What the numbers show:**
+- The biggest win is in the **tail**. Under contention the mutex makes the
+  other thread wait (and on Windows can put it to sleep), so p99 lands in
+  microseconds. The lock-free ring's p99 stays within about 20% of its
+  median.
+- About 230 ns one-way is the cost of moving cache lines between two P-cores
+  on this laptop, not the cost of the queue code. With both threads on
+  **hyperthreads of the same core** (CPUs 2 and 3, which share L1/L2), the
+  same ring does **82 M msg/s at 70 ns one-way**. On a server CPU with a
+  faster interconnect, cross-core numbers would be lower.
+- Ring throughput varies (13–29 M msg/s across runs) because in a flood test
+  the consumer keeps catching up to the producer, so the index cache line
+  bounces on almost every message. Batching publishes would amortize that.
+
+Correctness: single-threaded semantics tests, a layout test that keeps the
+indices on separate cache lines, and a 5M-message two-thread stress test (run
+50× in a row) that checks order and detects torn reads. ThreadSanitizer isn't
+available on MinGW, so running the stress test under TSan on Linux is a
+to-do.
+
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
 - [x] `rdtsc`-based timing and CPU pinning for accurate tail latency
 - [x] **v1**: pre-allocated order pool and open-addressing id map (no `new`/rehash for orders)
 - [x] **v2**: flat price-level array plus two-level bitmap instead of `std::map` (no allocation on any path)
-- [ ] Lock-free SPSC ring buffer between gateway thread and matching thread
+- [x] Lock-free SPSC ring buffer, benchmarked against a mutex-guarded ring
+- [ ] Wire the ring into a threaded pipeline: gateway thread → SPSC → matching thread → SPSC → publisher, with end-to-end latency
 - [ ] TCP order-entry gateway (binary protocol) plus end-to-end latency
 - [ ] Python WebSocket server streaming depth snapshots and trades
 - [ ] `perf stat` cache-miss profiling (Linux) before and after each optimization
@@ -163,7 +211,7 @@ Treat all of these as relative results, not absolute claims.
 include/lob/   public headers (types, order, events, order_book)
 src/           order book implementation and demo
 tests/         GoogleTest unit tests
-bench/         latency benchmark
+bench/         order book and queue benchmarks
 tools/         Python analysis scripts
 scripts/       build helpers
 ```

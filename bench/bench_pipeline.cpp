@@ -86,8 +86,8 @@ Result run(const std::vector<Command>& cmds, std::size_t warmup, double rate_mps
         Event e;
         while (execs < n) {
             if (!out->try_pop(e)) continue;
-            if (e.type == EventType::Trade) {
-                ++res.trades;
+            if (e.type != EventType::Exec) {
+                if (e.type == EventType::Trade) ++res.trades;
                 continue;
             }
             const std::uint64_t now = timing::rdtsc();

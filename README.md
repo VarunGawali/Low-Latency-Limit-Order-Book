@@ -2,8 +2,10 @@
 
 A single-instrument limit order book and matching engine in C++20, with
 price-time priority, built to be measured and then optimized step by step.
-Clients connect over TCP with a compact binary protocol. Python is used
-for tooling: a protocol client and latency analysis.
+Clients connect over TCP with a compact binary protocol. A Python service
+streams the live book to browsers over WebSocket.
+
+![Live order book streamed over WebSocket](docs/live-order-book.jpg)
 
 > Status: **v2**. Price levels live in a flat per-tick array, orders in a
 > pre-allocated pool, and order lookup goes through a fixed-size
@@ -22,7 +24,8 @@ for tooling: a protocol client and latency analysis.
 - Lock-free SPSC ring buffer for passing messages between threads
 - Threaded pipeline: gateway → matching engine → publisher, connected by SPSC rings, with per-stage latency tracing
 - TCP order-entry server (`lob_server`) with a binary protocol, maker/taker fills, cancel-on-disconnect, plus C++ and Python clients
-- 63 GoogleTest cases, including randomized differential, invariant and loopback-TCP tests
+- Market-data feed (snapshot + gap-free sequenced updates) and a Python WebSocket server with conflation and a live depth page
+- 72 GoogleTest cases (randomized differential, invariant and loopback-TCP tests) and 12 Python tests, including an end-to-end run against the real server
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -344,6 +347,70 @@ This is why trading firms use kernel-bypass networking (Solarflare
 Onload/`ef_vi`, DPDK) for order entry. Linux loopback is also typically
 several times faster than Windows'.
 
+## Market data: WebSocket order book streaming
+
+```bash
+./build/lob_server 9000                          # orders on 9000, market-data feed on 9001
+python marketdata/ws_server.py                   # binary feed -> WebSocket, http://127.0.0.1:8765
+python marketdata/simulate_flow.py --rate 300    # synthetic order flow to watch
+```
+
+```
+engine ─Level/Trade events─▶ gateway ─binary feed (TCP)─▶ ws_server.py ─JSON (WebSocket)─▶ browsers
+         (every changed level)   (book copy, snapshots,     (rebuilds book,
+                                  sequence numbers)          conflates every 100 ms)
+```
+
+**Engine** ([`matching_engine.hpp`](include/lob/matching_engine.hpp)): with
+`publish_levels` on, every command emits a `Level` event for each price level
+it changed, carrying the level's new total quantity and order count. That
+includes the maker levels a sweep consumed, the level a cancelled order left,
+and both the old and new levels of a modify. A test rebuilds the book purely
+from these events over 100k random commands and compares it level for level
+with the engine's real book. It's off by default, so pure matching benchmarks
+don't pay for it.
+
+**Feed** ([`protocol.hpp`](include/lob/net/protocol.hpp), served by the
+gateway on a second port): a subscriber first receives `Snapshot{seq, n}` and
+`n` level messages, then a live stream of `Level` and `Trade` messages with
+**consecutive sequence numbers**. The gateway keeps its own copy of the levels
+from the event stream, so snapshots never touch the engine thread. Tests
+verify there is no gap or overlap between snapshot and stream: a subscriber
+joining after 3,000 orders ends up with exactly the same book as one that
+watched from the start. A subscriber that falls behind is disconnected and
+must resubscribe for a fresh snapshot.
+
+**WebSocket server** ([`ws_server.py`](marketdata/ws_server.py), asyncio and
+`websockets`):
+- [`feed.py`](marketdata/feed.py) parses the binary feed with `struct` and
+  rebuilds the book. A sequence gap or corrupt frame triggers a reconnect and a
+  fresh snapshot, and every browser gets the new snapshot.
+- **Conflation**: the engine can change a level thousands of times a second,
+  but a screen only needs the latest state. Changes collect in a dict keyed by
+  `(side, price)` (last write wins) and go out as one batch per interval.
+  Trades are events, not state, so they are never merged.
+- New browsers get a full snapshot, then batches. Slow browsers can't stall
+  the others (`websockets.broadcast` never blocks).
+- It also serves the live page ([`static/index.html`](marketdata/static/index.html)):
+  a depth ladder with cumulative-size bars, markers on changed levels, spread
+  and mid, a trades tape, and live engine-updates vs. sent-after-conflation
+  counters.
+
+In the demo above (300 orders/s), the engine produced about 280 level
+updates/s and about 180/s were sent after 100 ms conflation. The saving grows
+with update rate, because more changes to the same level fall inside each
+interval.
+
+Tests ([`test_marketdata.py`](marketdata/test_marketdata.py), stdlib
+`unittest`) cover the parser at every possible TCP split point, snapshot/live
+and gap handling, and conflation semantics. They also include an
+**end-to-end test** that starts the real `lob_server`, sends orders over the
+binary order protocol and checks what a WebSocket client receives:
+
+```bash
+LOB_SERVER=build/lob_server python -m unittest discover -s marketdata -v
+```
+
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
@@ -354,7 +421,7 @@ several times faster than Windows'.
 - [x] Threaded pipeline: gateway → SPSC → matching engine → SPSC → publisher, with per-stage latency tracing
 - [ ] Re-run the pipeline on Linux with isolated cores to separate OS jitter from engine latency
 - [x] TCP order-entry gateway: binary protocol, `lob_server`, C++/Python clients, round-trip benchmark
-- [ ] Python WebSocket server streaming depth snapshots and trades
+- [x] Market-data feed plus Python WebSocket server streaming depth and trades, with conflation and a live page
 - [ ] `perf stat` cache-miss profiling (Linux) before and after each optimization
 
 ## Layout
@@ -365,6 +432,8 @@ include/lob/net/  wire protocol, sockets, TCP gateway, client
 src/              order book, gateway, lob_server, demo
 tests/            GoogleTest unit and integration tests
 bench/            order book, queue, pipeline and TCP benchmarks
-tools/            Python protocol client and latency analysis
+marketdata/       Python feed parser, WebSocket server, live page, order-flow simulator, tests
+tools/            Python order-entry client and latency analysis
+docs/             screenshots
 scripts/       build helpers
 ```

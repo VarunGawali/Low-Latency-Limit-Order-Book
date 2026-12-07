@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "lob/messages.hpp"
 #include "lob/order_book.hpp"
@@ -22,13 +24,28 @@ namespace lob {
 // tested single-threaded. run() is the thread loop that connects it to rings.
 class MatchingEngine {
 public:
-    explicit MatchingEngine(const BookConfig& cfg = {}) : book_(cfg) {}
+    // publish_levels: also emit a Level event for every price level a command
+    // changes (market data). Off by default, so pure matching benchmarks don't
+    // pay for it.
+    explicit MatchingEngine(const BookConfig& cfg = {}, bool publish_levels = false)
+        : book_(cfg), publish_levels_(publish_levels) {
+        touched_.reserve(64);
+    }
 
-    // Apply one command and emit its events: zero or more Trade events, then
-    // exactly one Exec event.
+    // Apply one command and emit its events in this order: zero or more Trade
+    // events, zero or more Level events (if enabled), then exactly one Exec.
     template <class Emit>
     void process(const Command& c, Emit&& emit) {
         const std::uint64_t t_in = timing::rdtsc();
+
+        // Market data: a cancel/modify changes the level the order sat at
+        // before, so record it before the book forgets it.
+        touched_.clear();
+        if (publish_levels_ && c.type != CommandType::New) {
+            Side s;
+            Price p;
+            if (book_.locate(c.id, s, p)) touch(s, p);
+        }
 
         ExecResult r;
         switch (c.type) {
@@ -47,6 +64,24 @@ public:
             e.price    = t.price;
             e.seq      = next_seq_++;
             emit(e);
+            if (publish_levels_) touch(opposite(t.taker_side), t.price);  // maker's level shrank
+        }
+
+        if (publish_levels_) {
+            Side s;
+            Price p;
+            if (book_.locate(c.id, s, p)) touch(s, p);  // where the order rests now (new or moved)
+            for (const auto& [side, price] : touched_) {
+                const LevelView v = book_.level(side, price);
+                Event l;
+                l.type      = EventType::Level;
+                l.side      = side;
+                l.price     = price;
+                l.qty       = v.qty;
+                l.remaining = v.orders;
+                l.seq       = next_seq_++;
+                emit(l);
+            }
         }
 
         Event x;
@@ -92,7 +127,16 @@ public:
     std::uint64_t processed() const noexcept { return processed_; }
 
 private:
+    void touch(Side s, Price p) {
+        for (const auto& [ts, tp] : touched_) {
+            if (ts == s && tp == p) return;  // each level reported once per command
+        }
+        touched_.emplace_back(s, p);
+    }
+
     OrderBook book_;
+    bool publish_levels_;
+    std::vector<std::pair<Side, Price>> touched_;  // levels changed by the current command
     std::uint64_t next_seq_ = 0;
     std::uint64_t processed_ = 0;
 };

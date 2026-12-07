@@ -9,7 +9,79 @@
 
 namespace lob::net {
 
-// One message from the server: check `type`, then read `exec` or `fill`.
+// Splits a TCP byte stream into protocol frames. Shared by both clients.
+class FramedSocket {
+public:
+    FramedSocket() = default;
+    ~FramedSocket() { close(); }
+    FramedSocket(const FramedSocket&) = delete;
+    FramedSocket& operator=(const FramedSocket&) = delete;
+
+    bool connect(const char* host, std::uint16_t port) {
+        sock_ = connect_tcp(host, port);
+        return sock_ != kInvalidSocket;
+    }
+    void close() {
+        close_socket(sock_);
+        sock_ = kInvalidSocket;
+    }
+    bool connected() const noexcept { return sock_ != kInvalidSocket; }
+
+    // Busy-poll mode: the socket becomes non-blocking and reads spin on recv
+    // instead of sleeping in the kernel. That avoids the OS wake-up latency on
+    // every message, at the cost of a fully busy core.
+    bool set_busy_poll() { return set_nonblocking(sock_); }
+
+    bool send_raw(const void* data, std::size_t len) {
+        const char* p = static_cast<const char*>(data);
+        while (len > 0) {
+            const long n = send_some(sock_, p, len);
+            if (n == -2) continue;  // busy-poll mode: kernel buffer full, retry
+            if (n <= 0) return false;
+            p += n;
+            len -= static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+    // Next complete frame: on success `data` points at `f.length` bytes, valid
+    // until the next call. timeout_ms < 0 blocks indefinitely. Returns false
+    // on timeout, disconnect, or a malformed stream.
+    bool next_frame(Frame& f, const char*& data, int timeout_ms) {
+        for (;;) {
+            f = peek_frame(buf_ + off_, len_ - off_);
+            if (f.status == FrameStatus::Invalid) return false;
+            if (f.status == FrameStatus::Ready) {
+                data = buf_ + off_;
+                off_ += f.length;
+                return true;
+            }
+            if (off_ > 0) {  // compact, then wait for more bytes
+                std::memmove(buf_, buf_ + off_, len_ - off_);
+                len_ -= off_;
+                off_ = 0;
+            }
+            if (timeout_ms >= 0) {
+                pollfd_t p{};
+                p.fd = sock_;
+                p.events = POLLRDNORM;
+                if (poll_sockets(&p, 1, timeout_ms) <= 0) return false;
+            }
+            const long n = recv_some(sock_, buf_ + len_, sizeof(buf_) - len_);
+            if (n == -2) continue;  // busy-poll mode: nothing yet, spin
+            if (n <= 0) return false;
+            len_ += static_cast<std::size_t>(n);
+        }
+    }
+
+private:
+    socket_t sock_ = kInvalidSocket;
+    char buf_[16 * 1024];
+    std::size_t off_ = 0;
+    std::size_t len_ = 0;
+};
+
+// One message from the order-entry server: check `type`, then read `exec` or `fill`.
 struct ServerMessage {
     MsgType       type = MsgType::ExecReport;
     ExecReportMsg exec{};
@@ -18,30 +90,8 @@ struct ServerMessage {
 
 // Simple blocking order-entry client (TCP_NODELAY on). Sending and receiving
 // may happen on two different threads (one sender, one reader).
-class OrderClient {
+class OrderClient : public FramedSocket {
 public:
-    OrderClient() = default;
-    ~OrderClient() { close(); }
-    OrderClient(const OrderClient&) = delete;
-    OrderClient& operator=(const OrderClient&) = delete;
-
-    bool connect(const char* host, std::uint16_t port) {
-        sock_ = connect_tcp(host, port);
-        return sock_ != kInvalidSocket;
-    }
-
-    void close() {
-        close_socket(sock_);
-        sock_ = kInvalidSocket;
-    }
-
-    bool connected() const noexcept { return sock_ != kInvalidSocket; }
-
-    // Busy-poll mode: the socket becomes non-blocking and read() spins on
-    // recv instead of sleeping in the kernel. That avoids the OS wake-up
-    // latency on every message, at the cost of a fully busy core.
-    bool set_busy_poll() { return set_nonblocking(sock_); }
-
     bool send_new(std::uint64_t cl, Side side, OrderType type, Price price, Quantity qty, std::uint64_t ref = 0) {
         auto m = make<NewOrderMsg>(MsgType::NewOrder);
         m.client_order_id = cl;
@@ -69,58 +119,42 @@ public:
         return send_raw(&m, sizeof m);
     }
 
-    // Send arbitrary bytes (tests use this for malformed input).
-    bool send_raw(const void* data, std::size_t len) {
-        const char* p = static_cast<const char*>(data);
-        while (len > 0) {
-            const long n = send_some(sock_, p, len);
-            if (n == -2) continue;  // busy-poll mode: kernel buffer full, retry
-            if (n <= 0) return false;
-            p += n;
-            len -= static_cast<std::size_t>(n);
-        }
+    bool read(ServerMessage& out, int timeout_ms = -1) {
+        Frame f;
+        const char* p;
+        if (!next_frame(f, p, timeout_ms)) return false;
+        out.type = f.type;
+        if (f.type == MsgType::ExecReport) out.exec = read_as<ExecReportMsg>(p);
+        else if (f.type == MsgType::Fill) out.fill = read_as<FillMsg>(p);
+        else return false;
         return true;
     }
+};
 
-    // Read the next server message. timeout_ms < 0 blocks indefinitely.
-    // Returns false on timeout, disconnect, or a malformed stream.
-    bool read(ServerMessage& out, int timeout_ms = -1) {
-        for (;;) {
-            const Frame f = peek_frame(buf_ + off_, len_ - off_);
-            if (f.status == FrameStatus::Invalid) return false;
-            if (f.status == FrameStatus::Ready) {
-                const char* p = buf_ + off_;
-                out.type = f.type;
-                if (f.type == MsgType::ExecReport) out.exec = read_as<ExecReportMsg>(p);
-                else if (f.type == MsgType::Fill) out.fill = read_as<FillMsg>(p);
-                else return false;
-                off_ += f.length;
-                return true;
-            }
-            // Need more bytes: compact, then wait/recv.
-            if (off_ > 0) {
-                std::memmove(buf_, buf_ + off_, len_ - off_);
-                len_ -= off_;
-                off_ = 0;
-            }
-            if (timeout_ms >= 0) {
-                pollfd_t p{};
-                p.fd = sock_;
-                p.events = POLLRDNORM;
-                if (poll_sockets(&p, 1, timeout_ms) <= 0) return false;
-            }
-            const long n = recv_some(sock_, buf_ + len_, sizeof(buf_) - len_);
-            if (n == -2) continue;  // busy-poll mode: nothing yet, spin
-            if (n <= 0) return false;
-            len_ += static_cast<std::size_t>(n);
+// One message from the market-data feed.
+struct MdMessage {
+    MsgType       type = MsgType::MdLevel;
+    MdSnapshotMsg snapshot{};
+    MdLevelMsg    level{};
+    MdTradeMsg    trade{};
+};
+
+// Market-data feed subscriber: the first message is a Snapshot followed by its
+// Level messages, then the live stream.
+class MarketDataClient : public FramedSocket {
+public:
+    bool read(MdMessage& out, int timeout_ms = -1) {
+        Frame f;
+        const char* p;
+        if (!next_frame(f, p, timeout_ms)) return false;
+        out.type = f.type;
+        switch (f.type) {
+            case MsgType::MdSnapshot: out.snapshot = read_as<MdSnapshotMsg>(p); return true;
+            case MsgType::MdLevel:    out.level = read_as<MdLevelMsg>(p); return true;
+            case MsgType::MdTrade:    out.trade = read_as<MdTradeMsg>(p); return true;
+            default:                  return false;
         }
     }
-
-private:
-    socket_t sock_ = kInvalidSocket;
-    char buf_[16 * 1024];
-    std::size_t off_ = 0;
-    std::size_t len_ = 0;
 };
 
 }  // namespace lob::net

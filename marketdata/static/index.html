@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LOB · live order book</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #16181d; --muted: #6b7280; --line: #e5e7eb;
+    --bid: #0f8a5f; --bid-bar: rgba(15, 138, 95, 0.14); --ask: #c2410c; --ask-bar: rgba(194, 65, 12, 0.13);
+    --flash-edge: #d4a106; --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1013; --panel: #161a1f; --text: #e6e8eb; --muted: #8b939e; --line: #262b33;
+      --bid: #34d399; --bid-bar: rgba(52, 211, 153, 0.13); --ask: #fb923c; --ask-bar: rgba(251, 146, 60, 0.13);
+      --flash-edge: #facc15;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .pill { margin-left: auto; font-size: 12px; padding: 3px 10px; border-radius: 999px;
+          border: 1px solid var(--line); color: var(--muted); }
+  .pill.live { color: var(--bid); border-color: currentColor; }
+  .pill.down { color: var(--ask); border-color: currentColor; }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 1px;
+           background: var(--line); border-bottom: 1px solid var(--line); }
+  .stat { background: var(--panel); padding: 10px 16px; }
+  .stat .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .stat .v { font: 600 17px var(--mono); font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+  main { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(260px, 360px); gap: 16px; padding: 16px 20px; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  section h2 { margin: 0; padding: 10px 14px; font-size: 13px; font-weight: 600; border-bottom: 1px solid var(--line); }
+  section h2 span { color: var(--muted); font-weight: 400; }
+
+  table { width: 100%; border-collapse: collapse; font: 13px var(--mono); font-variant-numeric: tabular-nums; }
+  th { color: var(--muted); font: 500 11px system-ui, sans-serif; text-transform: uppercase; letter-spacing: .04em;
+       text-align: right; padding: 6px 14px; }
+  td { text-align: right; padding: 3px 14px; position: relative; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  /* Depth ladder: grid rows (not a table) so each row paints one continuous bar. */
+  .ladder { font: 13px var(--mono); font-variant-numeric: tabular-nums; }
+  .ladder .r { display: grid; grid-template-columns: 1.2fr 1fr .8fr 1fr; padding: 3px 14px 3px 11px;
+               border-left: 3px solid transparent; }
+  .ladder .r > span { text-align: right; white-space: nowrap; }
+  .ladder .r > span:first-child { text-align: left; }
+  .ladder .head { color: var(--muted); font: 500 11px system-ui, sans-serif; text-transform: uppercase;
+                  letter-spacing: .04em; padding-top: 6px; padding-bottom: 6px; }
+  /* Bar grows from the right edge; its length is the cumulative size up to this level. */
+  .ladder .lvl { background: linear-gradient(to left, var(--bar) var(--w), transparent var(--w)); }
+  .ladder .bid { --bar: var(--bid-bar); } .ladder .ask { --bar: var(--ask-bar); }
+  .ladder .bid .px { color: var(--bid); } .ladder .ask .px { color: var(--ask); }
+  .ladder .flash { border-left-color: var(--flash-edge); }  /* level changed in the last moment */
+  .ladder .spread { color: var(--muted); font-size: 12px; text-align: center; padding: 6px;
+                    border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .ladder .empty { color: var(--muted); padding: 3px 14px; }
+
+  .tape { max-height: 640px; overflow: hidden; }
+  .tape td.buy { color: var(--bid); } .tape td.sell { color: var(--ask); }
+  .note { color: var(--muted); font-size: 12px; padding: 0 20px 20px; }
+  code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Limit order book</h1>
+  <span class="sub">price-time priority · C++ engine → binary feed → Python → WebSocket</span>
+  <span id="status" class="pill">connecting…</span>
+</header>
+
+<div class="stats">
+  <div class="stat"><div class="k">Best bid</div><div class="v" id="bb">–</div></div>
+  <div class="stat"><div class="k">Best ask</div><div class="v" id="ba">–</div></div>
+  <div class="stat"><div class="k">Spread</div><div class="v" id="sp">–</div></div>
+  <div class="stat"><div class="k">Last trade</div><div class="v" id="lt">–</div></div>
+  <div class="stat"><div class="k">Engine level updates/s</div><div class="v" id="lu">–</div></div>
+  <div class="stat"><div class="k">Sent after conflation/s</div><div class="v" id="ls">–</div></div>
+  <div class="stat"><div class="k">Feed seq</div><div class="v" id="seq">–</div></div>
+</div>
+
+<main>
+  <section>
+    <h2>Depth <span id="depthinfo"></span></h2>
+    <div class="ladder">
+      <div class="r head"><span>Price</span><span>Size</span><span>Orders</span><span>Total</span></div>
+      <div id="ladder"></div>
+    </div>
+  </section>
+  <section>
+    <h2>Trades <span id="tradecount"></span></h2>
+    <div class="tape">
+      <table>
+        <thead><tr><th>Time</th><th>Price</th><th>Size</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<p class="note">Prices are engine ticks shown at <code id="ticklabel"></code> per tick (change with <code>?tick=</code>).
+  Updates are conflated server-side: only the latest state of each level is sent per interval.</p>
+
+<script>
+const params = new URLSearchParams(location.search);
+const TICK = parseFloat(params.get("tick") || "0.01");
+const DEPTH = parseInt(params.get("depth") || "12", 10);
+const FLASH_MS = 400;  // how long a changed level stays marked
+const decimals = Math.max(0, Math.ceil(-Math.log10(TICK)));
+document.getElementById("ticklabel").textContent = TICK;
+const fmtPx = p => (p * TICK).toFixed(decimals);
+const fmtN = n => n.toLocaleString();
+
+const bids = new Map(), asks = new Map();   // price -> [qty, orders]
+let trades = [], totalTrades = 0, lastTrade = null, flashes = new Map(), dirty = true;
+
+function applyLevels(levels) {
+  for (const [side, price, qty, orders] of levels) {
+    const m = side === 0 ? bids : asks;
+    if (qty === 0) m.delete(price); else m.set(price, [qty, orders]);
+    flashes.set((side === 0 ? "b" : "a") + price, performance.now());
+  }
+}
+function addTrades(list) {
+  for (const t of list) { trades.unshift(t); lastTrade = t; }
+  if (trades.length > 60) trades.length = 60;
+}
+
+function connect(delay = 500) {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  const status = document.getElementById("status");
+  ws.onopen = () => { status.textContent = "live"; status.className = "pill live"; delay = 500; };
+  ws.onclose = () => {
+    status.textContent = "reconnecting…"; status.className = "pill down";
+    setTimeout(() => connect(Math.min(delay * 2, 5000)), delay);
+  };
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === "snapshot") {
+      bids.clear(); asks.clear(); flashes.clear();
+      for (const [p, q, o] of m.bids) bids.set(p, [q, o]);
+      for (const [p, q, o] of m.asks) asks.set(p, [q, o]);
+      trades = []; addTrades(m.trades);
+      setText("seq", fmtN(m.seq));
+    } else if (m.type === "update") {
+      applyLevels(m.levels);
+      addTrades(m.trades);
+      totalTrades += m.trade_count;
+      setText("seq", fmtN(m.seq));
+    } else if (m.type === "stats") {
+      setText("lu", fmtN(m.level_updates_per_s));
+      setText("ls", fmtN(m.levels_sent_per_s));
+      if (!m.feed_connected) { status.textContent = "engine offline"; status.className = "pill down"; }
+      else if (status.textContent !== "live") { status.textContent = "live"; status.className = "pill live"; }
+    }
+    dirty = true;
+  };
+}
+
+function setText(id, v) { document.getElementById(id).textContent = v; }
+
+function row(cls, price, qty, orders, total, maxTotal, key, now) {
+  const w = maxTotal ? (100 * total / maxTotal).toFixed(1) : 0;
+  const f = flashes.get(key);
+  const flash = f && now - f < FLASH_MS ? " flash" : "";
+  return `<div class="r lvl ${cls}${flash}" style="--w:${w}%"><span class="px">${fmtPx(price)}</span>` +
+         `<span>${fmtN(qty)}</span><span>${orders}</span><span>${fmtN(total)}</span></div>`;
+}
+
+function render() {
+  if (dirty) {
+    dirty = false;
+    const now = performance.now();
+    const b = [...bids.entries()].sort((x, y) => y[0] - x[0]).slice(0, DEPTH);
+    const a = [...asks.entries()].sort((x, y) => x[0] - y[0]).slice(0, DEPTH);
+    // cumulative totals from the inside out
+    let cum = 0; const bc = b.map(([p, [q]]) => (cum += q));
+    cum = 0; const ac = a.map(([p, [q]]) => (cum += q));
+    const maxTotal = Math.max(bc.at(-1) || 0, ac.at(-1) || 0);
+
+    let html = "";
+    for (let i = a.length - 1; i >= 0; i--) {
+      const [p, [q, o]] = a[i];
+      html += row("ask", p, q, o, ac[i], maxTotal, "a" + p, now);
+    }
+    if (!a.length) html += `<div class="empty">no asks</div>`;
+    const bb = b.length ? b[0][0] : null, ba = a.length ? a[0][0] : null;
+    const spread = bb !== null && ba !== null ? ba - bb : null;
+    html += `<div class="spread">${spread !== null
+      ? `spread ${fmtPx(spread)} · mid ${fmtPx((bb + ba) / 2)}` : "—"}</div>`;
+    b.forEach(([p, [q, o]], i) => { html += row("bid", p, q, o, bc[i], maxTotal, "b" + p, now); });
+    if (!b.length) html += `<div class="empty">no bids</div>`;
+    document.getElementById("ladder").innerHTML = html;
+
+    setText("bb", bb !== null ? fmtPx(bb) : "–");
+    setText("ba", ba !== null ? fmtPx(ba) : "–");
+    setText("sp", spread !== null ? fmtPx(spread) : "–");
+    setText("lt", lastTrade ? `${fmtPx(lastTrade.price)} × ${lastTrade.qty}` : "–");
+    setText("depthinfo", `· ${bids.size} bid / ${asks.size} ask levels`);
+    setText("tradecount", totalTrades ? `· ${fmtN(totalTrades)} since load` : "");
+
+    document.getElementById("trades").innerHTML = trades.map(t =>
+      `<tr><td>${new Date(t.ts * 1000).toLocaleTimeString()}</td>` +
+      `<td class="${t.side}">${fmtPx(t.price)}</td><td>${fmtN(t.qty)}</td></tr>`).join("");
+    // Drop expired markers, and re-render once more when the rest expire
+    // (instead of re-rendering every frame while any marker is showing).
+    for (const [k, t] of flashes) if (now - t >= FLASH_MS) flashes.delete(k);
+    if (flashes.size && !expiryTimer) {
+      expiryTimer = setTimeout(() => { expiryTimer = 0; dirty = true; }, FLASH_MS);
+    }
+  }
+  requestAnimationFrame(render);
+}
+let expiryTimer = 0;
+
+connect();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

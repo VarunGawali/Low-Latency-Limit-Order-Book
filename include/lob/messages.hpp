@@ -30,9 +30,13 @@ struct Command {
 enum class EventType : std::uint8_t {
     Trade,  // one per fill, emitted before the Exec report of the same command
     Exec,   // exactly one per command: final status of that command
+    Level,  // market data: a price level's new aggregate state (only if enabled)
 };
 
 // Matching engine -> publisher.
+//
+// Level events reuse fields: side + price identify the level, qty is its new
+// total quantity and remaining its order count (both 0 = level removed).
 struct Event {
     EventType     type      = EventType::Exec;
     Status        status    = Status::Rejected;   // Exec only

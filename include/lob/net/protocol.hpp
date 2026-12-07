@@ -13,6 +13,12 @@
 //
 //   client -> server: NewOrder 'N', Cancel 'X', Modify 'M'
 //   server -> client: ExecReport 'E' (one per request), Fill 'F' (one per execution, to each side)
+//
+// Market-data feed (separate port, server -> subscriber only):
+//   Snapshot 'S' {seq, n} followed by n Level messages = the whole book as of seq,
+//   then a live stream of Level 'L' (a level's new total; qty 0 = removed) and
+//   Trade 'T'. Every live message's seq is exactly one more than the previous,
+//   so subscribers can detect gaps.
 
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +32,9 @@ enum class MsgType : std::uint8_t {
     Modify     = 'M',
     ExecReport = 'E',
     Fill       = 'F',
+    MdSnapshot = 'S',
+    MdLevel    = 'L',
+    MdTrade    = 'T',
 };
 
 #pragma pack(push, 1)
@@ -85,8 +94,38 @@ struct FillMsg {
     std::uint64_t match_id;         // same id on both sides of an execution
 };
 
+struct MdSnapshotMsg {
+    Header        hdr;
+    std::uint64_t seq;     // the book below is the state after message `seq`
+    std::uint32_t levels;  // number of MdLevel messages that follow
+    std::uint32_t pad;
+};
+
+struct MdLevelMsg {
+    Header        hdr;
+    std::uint64_t seq;
+    std::int64_t  price;
+    std::uint32_t qty;     // new total at this price; 0 = level removed
+    std::uint32_t orders;
+    std::uint8_t  side;    // 0 = bid, 1 = ask
+    std::uint8_t  pad[3];
+};
+
+struct MdTradeMsg {
+    Header        hdr;
+    std::uint64_t seq;
+    std::int64_t  price;
+    std::uint32_t qty;
+    std::uint8_t  aggressor;  // side of the taker: 0 = buy, 1 = sell
+    std::uint8_t  pad[3];
+    std::uint64_t match_id;   // same id as the Fill messages for this execution
+};
+
 #pragma pack(pop)
 
+static_assert(sizeof(MdSnapshotMsg) == 20);
+static_assert(sizeof(MdLevelMsg) == 32);
+static_assert(sizeof(MdTradeMsg) == 36);
 static_assert(sizeof(Header) == 4);
 static_assert(sizeof(NewOrderMsg) == 36);
 static_assert(sizeof(CancelMsg) == 20);
@@ -104,6 +143,9 @@ constexpr std::size_t expected_length(MsgType t) noexcept {
         case MsgType::Modify:     return sizeof(ModifyMsg);
         case MsgType::ExecReport: return sizeof(ExecReportMsg);
         case MsgType::Fill:       return sizeof(FillMsg);
+        case MsgType::MdSnapshot: return sizeof(MdSnapshotMsg);
+        case MsgType::MdLevel:    return sizeof(MdLevelMsg);
+        case MsgType::MdTrade:    return sizeof(MdTradeMsg);
     }
     return 0;
 }

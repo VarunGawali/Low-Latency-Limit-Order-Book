@@ -66,6 +66,23 @@ public:
     std::size_t capacity() const noexcept { return pool_.capacity(); }
     bool contains(OrderId id) const noexcept { return ids_.find(id) != nullptr; }
 
+    // Where a resting order sits, for market-data bookkeeping. False if unknown.
+    bool locate(OrderId id, Side& side, Price& price) const noexcept {
+        const Order* o = ids_.find(id);
+        if (o == nullptr) return false;
+        side = o->side;
+        price = o->price;
+        return true;
+    }
+
+    // Aggregate state of one price level (qty 0 / orders 0 if empty or out of band).
+    LevelView level(Side side, Price price) const noexcept {
+        const BookSide& b = side == Side::Buy ? bids_ : asks_;
+        if (!b.in_band(price)) return {price, 0, 0};
+        const PriceLevel& l = b.at(price);
+        return {price, l.total_qty, l.count};
+    }
+
 private:
     template <class Crosses>
     Quantity match(OrderId taker, Side taker_side, Quantity qty, BookSide& book, Crosses crosses);

@@ -20,6 +20,23 @@ std::uint8_t request_code(CommandType c) {
     return 0;
 }
 
+// Write as much of a session's pending output as the socket accepts.
+// Returns false if the connection failed or the backlog exceeds `max_backlog`.
+bool flush_out(socket_t sock, std::vector<char>& out, std::size_t& off, std::size_t max_backlog) {
+    while (off < out.size()) {
+        const long n = send_some(sock, out.data() + off, out.size() - off);
+        if (n == -2) break;  // socket buffer full; POLLWRNORM will tell us when to retry
+        if (n < 0) return false;
+        off += static_cast<std::size_t>(n);
+    }
+    if (off == out.size()) {
+        out.clear();  // keeps capacity: no reallocation on the next burst
+        off = 0;
+        return true;
+    }
+    return out.size() - off <= max_backlog;  // slow consumer: drop it
+}
+
 }  // namespace
 
 TcpGateway::TcpGateway(ToEngine& to_engine, FromEngine& from_engine, const GatewayConfig& cfg)
@@ -29,36 +46,58 @@ TcpGateway::~TcpGateway() {
     for (auto& s : sessions_) {
         if (s->open) close_socket(s->sock);
     }
+    for (auto& m : md_sessions_) {
+        if (m->open) close_socket(m->sock);
+    }
     close_socket(listener_);
+    close_socket(md_listener_);
 }
 
 bool TcpGateway::listen() {
     listener_ = listen_tcp(cfg_.host, cfg_.port);
     if (listener_ == kInvalidSocket) return false;
     port_ = local_port(listener_);
+    if (cfg_.market_data) {
+        md_listener_ = listen_tcp(cfg_.host, cfg_.md_port);
+        if (md_listener_ == kInvalidSocket) return false;
+        md_port_ = local_port(md_listener_);
+    }
     return true;
 }
 
 void TcpGateway::run(const std::atomic<bool>& stop) {
     std::vector<pollfd_t> fds;
-    std::vector<std::uint32_t> owner;  // fds[k + 1] belongs to sessions_[owner[k]]
+    std::vector<std::uint32_t> owner;     // order-entry session index per fds entry
+    std::vector<std::uint32_t> md_owner;  // market-data session index per fds entry
+    const auto add_fd = [&fds](socket_t s, bool want_write) {
+        pollfd_t p{};
+        p.fd = s;
+        p.events = POLLRDNORM;
+        if (want_write) p.events |= POLLWRNORM;
+        fds.push_back(p);
+    };
 
     while (!stop.load(std::memory_order_acquire)) {
+        // Layout: [listener, md_listener?, order sessions..., md sessions...]
         fds.clear();
         owner.clear();
-        pollfd_t lp{};
-        lp.fd = listener_;
-        lp.events = POLLRDNORM;
-        fds.push_back(lp);
+        md_owner.clear();
+        add_fd(listener_, false);
+        const bool md = md_listener_ != kInvalidSocket;
+        if (md) add_fd(md_listener_, false);
+        const std::size_t first_session = fds.size();
         for (std::uint32_t i = 0; i < sessions_.size(); ++i) {
             const Session& s = *sessions_[i];
             if (!s.open) continue;
-            pollfd_t p{};
-            p.fd = s.sock;
-            p.events = POLLRDNORM;
-            if (s.out_off < s.out.size()) p.events |= POLLWRNORM;
-            fds.push_back(p);
+            add_fd(s.sock, s.out_off < s.out.size());
             owner.push_back(i);
+        }
+        const std::size_t first_md = fds.size();
+        for (std::uint32_t i = 0; i < md_sessions_.size(); ++i) {
+            const MdSession& m = *md_sessions_[i];
+            if (!m.open) continue;
+            add_fd(m.sock, m.out_off < m.out.size());
+            md_owner.push_back(i);
         }
 
         // Block briefly only when nothing is in flight. While the engine owes
@@ -68,11 +107,22 @@ void TcpGateway::run(const std::atomic<bool>& stop) {
 
         if (ready > 0) {
             if (fds[0].revents & POLLRDNORM) accept_new();
+            if (md && (fds[1].revents & POLLRDNORM)) accept_md();
             for (std::size_t k = 0; k < owner.size(); ++k) {
                 const std::uint32_t idx = owner[k];
                 if (!sessions_[idx]->open) continue;
-                if (fds[k + 1].revents & (POLLRDNORM | POLLHUP | POLLERR)) {
+                if (fds[first_session + k].revents & (POLLRDNORM | POLLHUP | POLLERR)) {
                     if (!read_session(idx)) close_session(idx);
+                }
+            }
+            for (std::size_t k = 0; k < md_owner.size(); ++k) {
+                const std::uint32_t idx = md_owner[k];
+                if (!md_sessions_[idx]->open) continue;
+                if (fds[first_md + k].revents & (POLLRDNORM | POLLHUP | POLLERR)) {
+                    // Subscribers never send anything: readable means closed (or junk).
+                    char scratch[256];
+                    const long n = recv_some(md_sessions_[idx]->sock, scratch, sizeof scratch);
+                    if (n != -2) close_md(idx);
                 }
             }
         }
@@ -81,6 +131,12 @@ void TcpGateway::run(const std::atomic<bool>& stop) {
         for (std::uint32_t i = 0; i < sessions_.size(); ++i) {
             Session& s = *sessions_[i];
             if (s.open && s.out_off < s.out.size() && !flush(i)) close_session(i);
+        }
+        for (std::uint32_t i = 0; i < md_sessions_.size(); ++i) {
+            MdSession& m = *md_sessions_[i];
+            if (m.open && m.out_off < m.out.size() && !flush_out(m.sock, m.out, m.out_off, cfg_.max_out_buffer)) {
+                close_md(i);  // slow subscriber: it must reconnect and take a fresh snapshot
+            }
         }
     }
 }
@@ -211,7 +267,12 @@ std::size_t TcpGateway::drain_events() {
 }
 
 void TcpGateway::on_event(const Event& e) {
+    if (e.type == EventType::Level) {
+        md_on_level(e);
+        return;
+    }
     if (e.type == EventType::Trade) {
+        md_on_trade(e);
         send_fill(e.id, e, 'R');        // taker removed liquidity
         send_fill(e.maker_id, e, 'A');  // maker added it
         const auto it = live_.find(e.maker_id);
@@ -342,18 +403,98 @@ void TcpGateway::enqueue(std::uint32_t idx, const void* msg, std::size_t len) {
 
 bool TcpGateway::flush(std::uint32_t idx) {
     Session& s = *sessions_[idx];
-    while (s.out_off < s.out.size()) {
-        const long n = send_some(s.sock, s.out.data() + s.out_off, s.out.size() - s.out_off);
-        if (n == -2) break;  // socket buffer full; POLLWRNORM will tell us when to retry
-        if (n < 0) return false;
-        s.out_off += static_cast<std::size_t>(n);
+    return flush_out(s.sock, s.out, s.out_off, cfg_.max_out_buffer);
+}
+
+// ---------------------------------------------------------------------------
+// Market data
+// ---------------------------------------------------------------------------
+
+void TcpGateway::accept_md() {
+    for (;;) {
+        const socket_t sock = ::accept(md_listener_, nullptr, nullptr);
+        if (sock == kInvalidSocket) return;
+        set_nonblocking(sock);
+        set_nodelay(sock);
+        auto m = std::make_unique<MdSession>();
+        m->sock = sock;
+        m->open = true;
+
+        // Snapshot of the current book, tagged with the seq it reflects.
+        // The live stream continues at md_seq_ + 1, so there is no gap or overlap.
+        auto snap = make<MdSnapshotMsg>(MsgType::MdSnapshot);
+        snap.seq = md_seq_;
+        snap.levels = static_cast<std::uint32_t>(md_bids_.size() + md_asks_.size());
+        const auto put = [&m](const void* p, std::size_t len) {
+            const char* b = static_cast<const char*>(p);
+            m->out.insert(m->out.end(), b, b + len);
+        };
+        put(&snap, sizeof snap);
+        const auto put_levels = [&](const auto& levels, std::uint8_t side) {
+            for (const auto& [price, st] : levels) {
+                auto l = make<MdLevelMsg>(MsgType::MdLevel);
+                l.seq = md_seq_;
+                l.price = price;
+                l.qty = st.qty;
+                l.orders = st.orders;
+                l.side = side;
+                put(&l, sizeof l);
+            }
+        };
+        put_levels(md_bids_, 0);
+        put_levels(md_asks_, 1);
+
+        md_sessions_.push_back(std::move(m));
+        ++stats_.md_subscribers;
     }
-    if (s.out_off == s.out.size()) {
-        s.out.clear();  // keeps capacity: no reallocation on the next burst
-        s.out_off = 0;
-        return true;
+}
+
+void TcpGateway::md_on_level(const Event& e) {
+    // Keep the gateway's copy of the book current (used for snapshots).
+    const auto apply = [&](auto& levels) {
+        if (e.qty == 0) levels.erase(e.price);
+        else levels[e.price] = LevelState{e.qty, e.remaining};
+    };
+    if (e.side == Side::Buy) apply(md_bids_); else apply(md_asks_);
+
+    auto l = make<MdLevelMsg>(MsgType::MdLevel);
+    l.seq    = ++md_seq_;
+    l.price  = e.price;
+    l.qty    = e.qty;
+    l.orders = e.remaining;
+    l.side   = e.side == Side::Buy ? 0 : 1;
+    md_broadcast(&l, sizeof l);
+}
+
+void TcpGateway::md_on_trade(const Event& e) {
+    if (md_listener_ == kInvalidSocket) return;
+    auto t = make<MdTradeMsg>(MsgType::MdTrade);
+    t.seq       = ++md_seq_;
+    t.price     = e.price;
+    t.qty       = e.qty;
+    t.aggressor = e.side == Side::Buy ? 0 : 1;
+    t.match_id  = e.seq;
+    md_broadcast(&t, sizeof t);
+}
+
+void TcpGateway::md_broadcast(const void* msg, std::size_t len) {
+    const char* b = static_cast<const char*>(msg);
+    for (auto& m : md_sessions_) {
+        if (!m->open) continue;
+        m->out.insert(m->out.end(), b, b + len);
+        ++stats_.md_messages_out;
     }
-    return s.out.size() - s.out_off <= cfg_.max_out_buffer;  // slow consumer: drop it
+}
+
+void TcpGateway::close_md(std::size_t idx) {
+    MdSession& m = *md_sessions_[idx];
+    if (!m.open) return;
+    m.open = false;
+    close_socket(m.sock);
+    m.sock = kInvalidSocket;
+    m.out.clear();
+    m.out.shrink_to_fit();
+    m.out_off = 0;
 }
 
 }  // namespace lob::net

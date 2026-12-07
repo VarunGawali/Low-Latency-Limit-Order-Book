@@ -14,6 +14,10 @@
 //   - The thread is pinned to one core with raised priority to reduce
 //     scheduler noise. Remaining spikes are mostly OS interrupts.
 //   - Tail latency (p99, p99.9, max) matters more than the mean.
+//   - --prefetch=N (default 2, 0 = off) issues prefetch hints for the
+//     messages N and 2N ahead while processing the current one, as the
+//     matching engine does with commands queued in its input ring. The cost
+//     of issuing them is inside each timed operation.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +63,37 @@ const char* large_pages_status(const Book& b) {
     else return "n/a";
 }
 
+// Prefetch hints for upcoming messages (see MatchingEngine::prefetch_upcoming).
+// Older OrderBook versions (built by scripts/perf_compare.sh) have no hints:
+// for them this is a no-op and prefetch is reported as "n/a".
+// Overridable so scripts/perf_compare.sh can build a no-prefetch baseline.
+#ifndef LOB_PREFETCH
+#define LOB_PREFETCH 2
+#endif
+constexpr std::size_t kDefaultPrefetch = LOB_PREFETCH;
+
+template <class Book>
+constexpr bool has_prefetch = requires(const Book& b) { b.prefetch_id(OrderId{}); };
+
+template <class Book>
+inline void prefetch_ahead(const Book& book, const std::vector<Msg>& msgs, std::size_t i, std::size_t d) {
+    if constexpr (has_prefetch<Book>) {
+        if (d == 0) return;
+        if (i + 2 * d < msgs.size()) book.prefetch_id(msgs[i + 2 * d].id);
+        if (i + d < msgs.size()) {
+            const Msg& n = msgs[i + d];
+            if (n.op == Op::Cancel) book.prefetch_order(n.id);
+            else book.prefetch_level(n.side, n.price);
+        }
+    }
+}
+
+template <class Book>
+std::string prefetch_status(std::size_t d) {
+    if constexpr (has_prefetch<Book>) return d == 0 ? "off" : std::to_string(d);
+    else return "n/a";
+}
+
 // Profiling mode for external profilers (VTune, perf stat) that count the whole
 // process. Runs only what matters: generate the messages once, then for each
 // repetition build a fresh book and replay the stream through it. No latency
@@ -73,7 +108,7 @@ const char* large_pages_status(const Book& b) {
 // leaves only the book's work.
 volatile std::uint64_t g_stream_sink = 0;
 
-int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
+int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only, std::size_t pf) {
     std::uint64_t sink = 0;
     const char* large = "n/a";
     for (int rep = 0; rep < reps; ++rep) {
@@ -87,7 +122,9 @@ int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
             }
             g_stream_sink = x;  // volatile store: the compiler can't drop the reads
         } else {
-            for (const Msg& m : msgs) {
+            for (std::size_t i = 0; i < msgs.size(); ++i) {
+                const Msg& m = msgs[i];
+                prefetch_ahead(book, msgs, i, pf);
                 ExecResult r;
                 switch (m.op) {
                     case Op::Add:
@@ -99,22 +136,25 @@ int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
         }
         sink += book.order_count();
     }
-    std::printf("PROFILE mode=%s reps=%d ops=%zu large_pages=%s checksum=%llu\n", gen_only ? "gen-only" : "full",
-                reps, gen_only ? std::size_t{0} : msgs.size() * static_cast<std::size_t>(reps), large,
-                static_cast<unsigned long long>(sink));
+    std::printf("PROFILE mode=%s reps=%d ops=%zu large_pages=%s prefetch=%s checksum=%llu\n",
+                gen_only ? "gen-only" : "full", reps,
+                gen_only ? std::size_t{0} : msgs.size() * static_cast<std::size_t>(reps), large,
+                prefetch_status<OrderBook>(pf).c_str(), static_cast<unsigned long long>(sink));
     return 0;
 }
 
 int main(int argc, char** argv) {
-    // Positional: [samples] [csv_path]; flags anywhere: --profile, --gen-only, --reps=N
+    // Positional: [samples] [csv_path]; flags anywhere: --profile, --gen-only, --reps=N, --prefetch=N
     std::vector<std::string> pos;
     bool profile = false, gen_only = false;
     int reps = 10;
+    std::size_t pf = kDefaultPrefetch;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--profile") profile = true;
         else if (a == "--gen-only") profile = gen_only = true;
         else if (a.rfind("--reps=", 0) == 0) reps = std::atoi(a.c_str() + 7);
+        else if (a.rfind("--prefetch=", 0) == 0) pf = std::strtoull(a.c_str() + 11, nullptr, 10);
         else pos.push_back(a);
     }
     const std::size_t warmup  = 200'000;
@@ -128,7 +168,7 @@ int main(int argc, char** argv) {
 
     std::printf("Generating %zu messages...\n", warmup + samples);
     const auto msgs = generate(warmup + samples, 42);
-    if (profile) return run_profile(msgs, reps, gen_only);
+    if (profile) return run_profile(msgs, reps, gen_only, pf);
 
     const double ticks_per_ns = lob::timing::calibrate_ticks_per_ns();
 
@@ -163,12 +203,16 @@ int main(int argc, char** argv) {
         sink += r.filled;
     };
 
-    for (std::size_t i = 0; i < warmup; ++i) apply(msgs[i]);
+    for (std::size_t i = 0; i < warmup; ++i) {
+        prefetch_ahead(book, msgs, i, pf);
+        apply(msgs[i]);
+    }
 
     counters.start();  // hardware counters cover the measured loop only
     for (std::size_t i = warmup; i < msgs.size(); ++i) {
         const Msg& m = msgs[i];
         const auto t0 = lob::timing::rdtsc();
+        prefetch_ahead(book, msgs, i, pf);
         apply(m);
         const auto t1 = lob::timing::rdtsc();
         ticks.push_back(t1 - t0);
@@ -225,8 +269,9 @@ int main(int argc, char** argv) {
         std::printf("\nHardware counters: unavailable on this platform/VM\n");
     }
 
-    std::printf("\nResting orders at end: %zu   (checksum %llu)   large pages: %s\n", book.order_count(),
-                static_cast<unsigned long long>(sink), large_pages_status(book));
+    std::printf("\nResting orders at end: %zu   (checksum %llu)   large pages: %s   prefetch: %s\n",
+                book.order_count(), static_cast<unsigned long long>(sink), large_pages_status(book),
+                prefetch_status<OrderBook>(pf).c_str());
     std::printf("Raw samples written to %s\n", csv_path.c_str());
     return 0;
 }

@@ -87,6 +87,18 @@ public:
         return {price, l.total_qty, l.count};
     }
 
+    // Prefetch hints for a command that will arrive soon. They change no state
+    // and only affect timing; see OrderIdMap for the two-stage scheme.
+    //   prefetch_id     far ahead, any command (new: duplicate check + insert)
+    //   prefetch_order  nearer, cancel/modify: the resting Order itself
+    //   prefetch_level  nearer, new order: the level it will rest at
+    void prefetch_id(OrderId id) const noexcept { ids_.prefetch_slot(id); }
+    void prefetch_order(OrderId id) const noexcept { ids_.prefetch_order(id); }
+    void prefetch_level(Side side, Price price) const noexcept {
+        const BookSide& b = side == Side::Buy ? bids_ : asks_;
+        if (b.in_band(price)) prefetch(&b.at(price));
+    }
+
     // True if the order pool got large pages (see huge_alloc.hpp).
     bool large_pages() const noexcept { return pool_.large_pages(); }
 

@@ -4,8 +4,8 @@
 #   scripts/perf_compare.sh [runs]          (default 5 runs per version)
 #
 # For each version (v0 = std::map + unordered_map, v1 = pool + open-addressing
-# map, v2 = flat price ladder, v3 = current: 32-byte orders, 8-byte id slots,
-# large pages), this exports that commit's order-book source (or the checkout),
+# map, v2 = flat price ladder, v3 = 32-byte orders, 8-byte id slots, large
+# pages, v4 = v3 + prefetching the next commands' memory), this exports that commit's order-book source (or the checkout),
 # compiles TODAY's benchmark harness against it (same workload, same timing,
 # same counters), runs it `runs` times, and prints the median of each counter
 # per operation.
@@ -15,7 +15,7 @@
 # user space: kernel.perf_event_paranoid <= 2 (the script checks).
 #
 # Env: CXX (default g++), CXXFLAGS (default -O3 -march=native), KEEP=1 keeps
-# the work dir, BUILD_ONLY=1 just builds $WORK/{v0,v1,v2}/lob_bench and stops
+# the work dir, BUILD_ONLY=1 just builds $WORK/v*/lob_bench and stops
 # (used by scripts/vtune_compare.ps1 on Windows).
 set -euo pipefail
 
@@ -26,11 +26,14 @@ ROOT="$(git rev-parse --show-toplevel)"
 WORK="${TMPDIR:-/tmp}/lob-perf-compare"
 cd "$ROOT"
 
-VERSIONS=(v0 v1 v2 v3)
+VERSIONS=(v0 v1 v2 v3 v4)
 # WORKTREE = the current checkout, including uncommitted changes.
-declare -A COMMIT=([v0]=fb569f5 [v1]=278a758 [v2]=0fb0429 [v3]=WORKTREE)
+declare -A COMMIT=([v0]=fb569f5 [v1]=278a758 [v2]=0fb0429 [v3]=WORKTREE [v4]=WORKTREE)
 # Constructor arguments per version (see LOB_BOOK_ARGS in bench/bench_order_book.cpp).
-declare -A BOOK_ARGS=([v0]="" [v1]="std::size_t{1} << 20" [v2]="__default__" [v3]="__default__")
+declare -A BOOK_ARGS=([v0]="" [v1]="std::size_t{1} << 20" [v2]="__default__" [v3]="__default__" [v4]="__default__")
+# Extra defines: v3 is today's code with prefetching off (identical to the v3.1
+# commit otherwise), so v3 -> v4 isolates the prefetch hints.
+declare -A EXTRA_DEFS=([v3]="-DLOB_PREFETCH=0")
 
 LIBS=()
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) LIBS+=(-ladvapi32) ;; esac  # large-page privilege calls
@@ -66,6 +69,7 @@ for v in "${VERSIONS[@]}"; do
     if [[ "${BOOK_ARGS[$v]}" != "__default__" ]]; then
         defs+=("-DLOB_BOOK_ARGS=${BOOK_ARGS[$v]}")
     fi
+    [[ -n "${EXTRA_DEFS[$v]:-}" ]] && defs+=("${EXTRA_DEFS[$v]}")
     srcs=("$dir/src/order_book.cpp")
     [[ -e "$dir/src/huge_alloc.cpp" ]] && srcs+=("$dir/src/huge_alloc.cpp")  # v3+
     echo "building $v (${COMMIT[$v]})"

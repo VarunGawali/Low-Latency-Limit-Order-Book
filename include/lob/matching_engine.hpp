@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -24,6 +25,9 @@ namespace lob {
 // tested single-threaded. run() is the thread loop that connects it to rings.
 class MatchingEngine {
 public:
+    // Chosen by sweeping bench/bench_order_book.cpp --prefetch=N (see README).
+    static constexpr std::size_t kDefaultPrefetchDistance = 2;
+
     // publish_levels: also emit a Level event for every price level a command
     // changes (market data). Off by default, so pure matching benchmarks don't
     // pay for it.
@@ -119,7 +123,30 @@ public:
                 // so one more pop is enough to catch anything still in the ring.
                 if (!in.try_pop(c)) break;
             }
+            if constexpr (requires { in.peek(0); }) {
+                if (prefetch_distance_ != 0) prefetch_upcoming(in);
+            }
             process(c, emit);
+        }
+    }
+
+    // How many commands ahead run() prefetches (0 = off). Only matters when
+    // commands queue up: with an empty ring there is nothing to look ahead at.
+    void set_prefetch_distance(std::size_t d) noexcept { prefetch_distance_ = d; }
+    std::size_t prefetch_distance() const noexcept { return prefetch_distance_; }
+
+    // Prefetch hints for commands queued behind the current one: a two-stage
+    // pipeline (see OrderIdMap). At 2d ahead, start loading the command's
+    // id-table slot. At d ahead that slot is cached, so read it and start
+    // loading the resting Order (cancel/modify) or the target level (new).
+    // By the time a command is processed, its memory is (ideally) in L1.
+    template <class InRing>
+    void prefetch_upcoming(const InRing& in) const noexcept {
+        const std::size_t d = prefetch_distance_;
+        if (const Command* far = in.peek(2 * d - 1)) book_.prefetch_id(far->id);
+        if (const Command* near = in.peek(d - 1)) {
+            if (near->type == CommandType::New) book_.prefetch_level(near->side, near->price);
+            else book_.prefetch_order(near->id);
         }
     }
 
@@ -136,6 +163,7 @@ private:
 
     OrderBook book_;
     bool publish_levels_;
+    std::size_t prefetch_distance_ = kDefaultPrefetchDistance;
     std::vector<std::pair<Side, Price>> touched_;  // levels changed by the current command
     std::uint64_t next_seq_ = 0;
     std::uint64_t processed_ = 0;

@@ -182,3 +182,47 @@ TEST(Pipeline, EngineStopsWhenStoppedWithEmptyRing) {
     eng.run(in, out, stop);  // must return immediately
     EXPECT_EQ(eng.processed(), 0u);
 }
+
+// With the whole command stream queued up front, run() can look the full
+// prefetch distance ahead on every command. Prefetching is only a hint, so the
+// output must match the single-threaded reference exactly, at any distance.
+TEST(Pipeline, PrefetchDistanceDoesNotChangeOutput) {
+    std::mt19937_64 rng(9);
+    std::vector<Command> cmds;
+    OrderId next = 1;
+    for (int i = 0; i < 3000; ++i) {
+        const int r = static_cast<int>(rng() % 100);
+        const Side side = (rng() & 1) ? Side::Buy : Side::Sell;
+        const Price px = 1000 + static_cast<Price>(rng() % 21) - 10;
+        const Quantity q = 1 + static_cast<Quantity>(rng() % 20);
+        if (r < 55 || next == 1) cmds.push_back(new_order(next++, side, px, q));
+        else if (r < 80) cmds.push_back(cancel(1 + rng() % (next - 1)));
+        else if (r < 95) cmds.push_back(modify(1 + rng() % (next - 1), px, q));
+        else cmds.push_back(new_order(next++, side, 0, q, OrderType::Market));
+    }
+    cmds.push_back(cancel(999'999));          // unknown id
+    cmds.push_back(new_order(next, Side::Buy, 5'000'000, 1));  // out of band price
+
+    MatchingEngine ref;
+    Collector expected;
+    for (const auto& c : cmds) ref.process(c, std::ref(expected));
+
+    for (std::size_t d : {0u, 1u, 4u, 16u, 5000u}) {
+        auto in = std::make_unique<SpscRing<Command, 4096>>();
+        auto out = std::make_unique<SpscRing<Event, 16384>>();
+        for (const auto& c : cmds) ASSERT_TRUE(in->try_push(c));
+        MatchingEngine eng;
+        eng.set_prefetch_distance(d);
+        std::atomic<bool> stop{true};
+        eng.run(*in, *out, stop);  // drains the ring, then returns
+
+        Event e;
+        std::size_t i = 0;
+        while (out->try_pop(e)) {
+            ASSERT_LT(i, expected.events.size());
+            ASSERT_TRUE(same_event(e, expected.events[i])) << "distance " << d << ", event " << i;
+            ++i;
+        }
+        EXPECT_EQ(i, expected.events.size()) << "distance " << d;
+    }
+}

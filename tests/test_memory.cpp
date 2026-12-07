@@ -177,6 +177,37 @@ TEST(OrderIdMap, MatchesReferenceUnderRandomChurn) {
     }
 }
 
+// Prefetch hints must be safe for any id (present, absent, reserved 0) and
+// must not change the map.
+TEST(OrderIdMap, PrefetchHintsAreHarmless) {
+    std::vector<Order> pool(16);
+    OrderIdMap m(16, pool.data());
+    for (OrderIdx i = 0; i < 10; ++i) {
+        pool[i].id = 100 + i;
+        m.insert(100 + i, i);
+    }
+    for (OrderId id : {OrderId{0}, OrderId{100}, OrderId{105}, OrderId{12345}, ~OrderId{0}}) {
+        m.prefetch_slot(id);
+        m.prefetch_order(id);
+    }
+    EXPECT_EQ(m.size(), 10u);
+    for (OrderIdx i = 0; i < 10; ++i) EXPECT_EQ(m.find(100 + i), i);
+}
+
+TEST(OrderBookPrefetch, HintsAcceptAnyInput) {
+    OrderBook book(BookConfig{.min_price = 1, .max_price = 1000, .max_orders = 8});
+    book.add_order(1, Side::Buy, OrderType::Limit, 100, 5);
+    book.prefetch_id(1);
+    book.prefetch_id(42);
+    book.prefetch_order(1);
+    book.prefetch_order(42);
+    book.prefetch_level(Side::Buy, 100);
+    book.prefetch_level(Side::Sell, 0);        // out of band: ignored
+    book.prefetch_level(Side::Sell, 1 << 30);  // out of band: ignored
+    EXPECT_EQ(book.order_count(), 1u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 5u);
+}
+
 // ---------- OrderBook capacity ----------
 
 TEST(OrderBookCapacity, RejectsReservedIdZero) {

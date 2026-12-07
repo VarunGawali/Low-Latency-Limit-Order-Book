@@ -68,6 +68,22 @@ public:
         return true;
     }
 
+    // Consumer thread only. The k-th element after the next one to pop
+    // (k = 0 is the next one), or nullptr if it isn't known to be queued.
+    // Lets the consumer look ahead without popping, e.g. to prefetch what
+    // upcoming messages will touch. The pointer stays valid until the consumer
+    // pops past that element: the producer never overwrites unpopped slots.
+    //
+    // Deliberately sees only elements the consumer already knows about (its
+    // cached head, refreshed by try_pop when it runs dry). Re-reading the
+    // shared head here would pull the producer's cache line across cores on
+    // every call, which costs more than a missed prefetch.
+    const T* peek(std::size_t k) const noexcept {
+        const std::size_t tail = tail_.load(std::memory_order_relaxed);
+        if (head_cache_ - tail <= k) return nullptr;
+        return &slots_[(tail + k) & kMask];
+    }
+
     // Approximate when called while the other thread is active.
     std::size_t size_approx() const noexcept {
         return head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_acquire);

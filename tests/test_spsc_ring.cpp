@@ -90,3 +90,36 @@ TEST(SpscRing, ConcurrentTransferIsCompleteOrderedAndUntorn) {
     EXPECT_TRUE(ok) << "corrupt or out-of-order message near seq " << expected;
     EXPECT_FALSE(q->try_pop(m));
 }
+
+// ---------- peek (consumer look-ahead) ----------
+
+TEST(SpscRing, PeekSeesQueuedElementsInOrderWithoutPopping) {
+    SpscRing<int, 8> q;
+    EXPECT_EQ(q.peek(0), nullptr);
+    for (int i = 1; i <= 5; ++i) ASSERT_TRUE(q.try_push(i * 10));
+    int v = 0;
+    ASSERT_TRUE(q.try_pop(v));  // refreshes the consumer's view of head
+    EXPECT_EQ(v, 10);
+    ASSERT_NE(q.peek(0), nullptr);
+    EXPECT_EQ(*q.peek(0), 20);
+    EXPECT_EQ(*q.peek(3), 50);
+    EXPECT_EQ(q.peek(4), nullptr);  // only 4 left
+    ASSERT_TRUE(q.try_pop(v));
+    EXPECT_EQ(v, 20);  // peek did not consume
+    EXPECT_EQ(*q.peek(0), 30);
+}
+
+TEST(SpscRing, PeekWorksAcrossWrapAround) {
+    SpscRing<int, 4> q;
+    int v = 0;
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(q.try_push(i));
+        ASSERT_TRUE(q.try_pop(v));
+    }
+    for (int i = 100; i < 104; ++i) ASSERT_TRUE(q.try_push(i));  // indices 3..6 wrap
+    ASSERT_TRUE(q.try_pop(v));
+    EXPECT_EQ(v, 100);
+    EXPECT_EQ(*q.peek(0), 101);
+    EXPECT_EQ(*q.peek(2), 103);
+    EXPECT_EQ(q.peek(3), nullptr);
+}

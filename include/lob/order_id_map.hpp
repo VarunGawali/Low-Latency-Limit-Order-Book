@@ -5,6 +5,7 @@
 
 #include "lob/huge_alloc.hpp"
 #include "lob/order.hpp"
+#include "lob/prefetch.hpp"
 #include "lob/types.hpp"
 
 namespace lob {
@@ -86,6 +87,29 @@ public:
         slots_[hole] = Slot{};
         --size_;
         return true;
+    }
+
+    // ---- Prefetch hints (no effect on results, only on timing) ----
+    //
+    // A lookup is two dependent cache misses: the slot, then the Order it
+    // points to. A caller that knows upcoming ids (the engine can see the next
+    // commands in its input ring) hides both with a two-stage pipeline:
+    //   far ahead:  prefetch_slot(id)    start loading the id's home slot
+    //   near ahead: prefetch_order(id)   slot is cached by now: read it and
+    //                                    start loading the Order it points to
+
+    void prefetch_slot(OrderId id) const noexcept { prefetch(&slots_[home_of(tag_of(id))]); }
+
+    // Prefetches the Order of every slot in the probe run whose tag matches
+    // (almost always exactly one). Ids are not verified: that would mean
+    // waiting for the very load being prefetched.
+    void prefetch_order(OrderId id) const noexcept {
+        const std::uint32_t tag = tag_of(id);
+        for (std::size_t i = home_of(tag);; i = (i + 1) & mask_) {
+            const Slot s = slots_[i];
+            if (s.idx == kNil) return;
+            if (s.tag == tag) prefetch(&orders_[s.idx]);
+        }
     }
 
     std::size_t size() const noexcept { return size_; }

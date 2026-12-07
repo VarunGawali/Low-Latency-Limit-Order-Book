@@ -7,11 +7,12 @@ streams the live book to browsers over WebSocket.
 
 ![Live order book streamed over WebSocket](docs/live-order-book.jpg)
 
-> Status: **v3.1**. Price levels live in a flat per-tick array of 16-byte
+> Status: **v4**. Price levels live in a flat per-tick array of 16-byte
 > levels, orders are 32-byte records in a pre-allocated pool linked by 32-bit
 > indices, and order lookup goes through a fixed-size open-addressing hash table
 > with 8-byte slots, so placing, matching and cancelling never touch the heap. Large arrays
-> use 2 MB pages where the OS allows. Each version is measured against the
+> use 2 MB pages where the OS allows. The engine prefetches the memory of
+> commands queued behind the current one. Each version is measured against the
 > previous one below, including with hardware counters.
 
 ## Features
@@ -27,7 +28,7 @@ streams the live book to browsers over WebSocket.
 - Threaded pipeline: gateway → matching engine → publisher, connected by SPSC rings, with per-stage latency tracing
 - TCP order-entry server (`lob_server`) with a binary protocol, maker/taker fills, cancel-on-disconnect, plus C++ and Python clients
 - Market-data feed (snapshot + gap-free sequenced updates) and a Python WebSocket server with conflation and a live depth page
-- 72 GoogleTest cases (randomized differential, invariant and loopback-TCP tests) and 12 Python tests, including an end-to-end run against the real server
+- 82 GoogleTest cases (randomized differential, invariant and loopback-TCP tests) and 12 Python tests, including an end-to-end run against the real server
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -54,6 +55,7 @@ streams the live book to browsers over WebSocket.
 | Trades written to a reused vector | No allocation on the hot path after warm-up |
 | Single-threaded book | One matching thread per instrument, fed by a queue. No locks in the matcher |
 | [`SpscRing`](include/lob/spsc_ring.hpp): lock-free single-producer/single-consumer queue | Feeds that matching thread. Plain loads and stores with acquire/release ordering, no CAS. Indices on separate cache lines, and each side caches the other's index |
+| Two-stage software prefetch of queued commands ([`MatchingEngine::prefetch_upcoming`](include/lob/matching_engine.hpp)) | A cancel is two dependent DRAM misses (id slot, then Order). The engine `peek`s its input ring: 2d commands ahead it prefetches the id slot, d ahead it reads that (now cached) slot and prefetches the Order or price level. Only hints: results are identical with it off |
 
 | Operation | v0 (`std::map`) | v2 (flat ladder) |
 |---|---|---|
@@ -233,6 +235,97 @@ in-process `perf_event_open` counters (no VTune needed). WSL2 does **not**
 work for this: Hyper-V doesn't expose the PMU to the VM on this CPU (`dmesg`:
 "no PMU driver, software events only"), even with `hardwarePerformanceCounters`
 enabled.
+
+### v4: prefetching the next commands' memory
+
+The counters above left about one DRAM access per operation: random reads of
+the id-table slot and, for cancels, of the `Order` the slot points to (two
+*dependent* misses). Shrinking the structures (v3, v3.1) didn't help, so v4
+hides the latency instead. The engine already has the upcoming commands in
+its input ring, so while processing command *i* it uses
+[`SpscRing::peek`](include/lob/spsc_ring.hpp) to look ahead:
+
+- command *i + 2d*: prefetch its id-table slot
+- command *i + d*: that slot is cached by now, so read it and prefetch the
+  `Order` (cancel/modify) or the price level (new order)
+
+[`prefetch_upcoming`](include/lob/matching_engine.hpp) does this in the engine,
+and `lob_bench --prefetch=N` does the same over the benchmark's message array.
+The hints change no state, and every distance produces the same checksum and
+event stream (tested).
+
+**Per-operation latency** (fenced `rdtsc` per operation, median of 5
+interleaved runs, ns):
+
+| | mean | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| no prefetch | 440 | 379 | 651 | 967 | 1,382 |
+| d = 2 (default) | 311 | 271 | 420 | 815 | 1,335 |
+| d = 4 | 347 | 305 | 448 | 885 | 1,410 |
+| d = 8 | 325 | 283 | 429 | 847 | 1,330 |
+| change at d = 2 | **−29%** | **−28%** | **−35%** | −16% | −3% |
+
+By operation (one run, d = 8, p50 / p99 / p99.9 in ns): cancel 569 / 935 /
+1,384 → **297 / 547 / 822**; add 365 / 572 / 996 → 257 / 510 / 740; aggressive
+orders unchanged (429 → 446 p50). Aggressors touch the opposite side's best level
+and the resting makers at its head, which aren't prefetched.
+
+**Hardware counters** (VTune, same method as above, per operation, median of
+3 runs):
+
+| | no prefetch | d = 2 | d = 4 | d = 8 |
+|---|---|---|---|---|
+| cycles | 90.3 | 87.5 | 92.8 | 95.7 |
+| instructions | 188 | 229 | 229 | 230 |
+| L1 load misses | 1.04 | ≈ 0 | ≈ 0 | ≈ 0 |
+| L2 load misses | 1.09 | ≈ 0 | ≈ 0 | ≈ 0 |
+| L3 load misses | 0.73 | ≈ 0 | ≈ 0 | ≈ 0 |
+| dTLB page walks | 0.88 | 0.86 | 0.86 | 0.88 |
+| branch mispredicts | 1.03 | 1.32 | 1.49 | 1.49 |
+
+("≈ 0": within ±0.2 of zero after subtracting the gen-only baseline.)
+
+**What this shows:**
+- **The demand misses are gone.** The book's own loads no longer start cache
+  misses: the line is either already in L1 or on its way (a load that finds
+  its line still arriving counts as a fill-buffer hit, not a miss, so "≈ 0"
+  doesn't mean every wait is hidden). The DRAM traffic still happens, but it
+  starts a few commands earlier. TLB walks don't change because the
+  prefetches do the walks.
+- **Latency improves, throughput mostly doesn't.** In the profile run
+  (operations back to back, unfenced), cycles per operation barely move. The
+  out-of-order core was already overlapping one operation's DRAM miss with
+  the next operations' work. The hints add ~40 instructions and ~0.3
+  mispredicts per operation, which eats most of what's saved. When each operation is
+  measured on its own (fenced `rdtsc`), nothing overlaps, every miss is paid
+  in full, and that's where prefetching pays: about −30% mean/p50.
+  A matching engine cares about the second case: the latency of each order.
+- **It needs a backlog.** With an empty input ring there is nothing to look
+  ahead at, so a lone order arriving at an idle engine gets no benefit. It
+  helps exactly when commands queue up, which is when latency grows. In the
+  threaded pipeline under load (`lob_bench_pipeline --prefetch=0` vs `2`,
+  2 runs) the engine's per-command time fell from p50 ~610–700 ns to
+  ~460–490 ns and p90 ~1.0–1.1 µs to ~0.7 µs, and sustained throughput rose
+  from 0.72–0.82 to 0.84–0.88 M commands/s.
+- **Longer distances don't help.** d = 2 did as well as or better than 4 and
+  8 on every measure. Larger distances add instructions and mispredicts
+  without removing more misses, and they need a deeper backlog in the ring.
+- **Check the generated code.** GCC 13 at `-O2`/`-O3` silently deleted every
+  `__builtin_prefetch` in the benchmark loop: the first VTune run showed no
+  change at all, and `objdump` showed no `prefetcht0` instructions.
+  [`prefetch.hpp`](include/lob/prefetch.hpp) now uses an `asm volatile`
+  `prefetcht0` that the compiler can't remove.
+
+These runs were on the same laptop but on a different day from the tables
+above, and absolute latencies were ~2x higher throughout (no-prefetch p50
+379 ns vs 147 ns for v2 earlier), most likely a different power/frequency
+state. Only compare numbers within one table. Reproduce:
+
+```powershell
+$env:TMPDIR = "$env:LOCALAPPDATA\Temp\lobperf"; $env:BUILD_ONLY = 1; bash scripts/perf_compare.sh   # v3 = prefetch off, v4 = on
+powershell -ExecutionPolicy Bypass -File scripts\vtune_compare.ps1 -Versions v3,v4                  # as administrator
+python tools\vtune_summary.py "$env:LOCALAPPDATA\Temp\lobperf\lob-perf-compare\vtune"
+```
 
 ## Inter-thread queue: lock-free SPSC vs. mutex
 
@@ -507,7 +600,8 @@ LOB_SERVER=build/lob_server python -m unittest discover -s marketdata -v
 - [x] **v3**: 32-byte `Order` with index links, 16-byte `PriceLevel`, large-page allocator (half the memory; no measurable speedup)
 - [x] **v3.1**: 8-byte tagged-index id-table slots, 32 → 16 MB (half the memory; no measurable speedup)
 - [ ] Measure with large pages enabled (needs the "Lock pages in memory" right on Windows, or Linux)
-- [ ] Hide the remaining ~1 DRAM access per operation instead of shrinking it: prefetch the next command's id-table slot and order while processing the current one (the engine can look one command ahead in its input ring)
+- [x] **v4**: two-stage software prefetch of queued commands (id slot, then order/level): demand cache misses ≈ 0, per-operation latency −29% mean / −28% p50 / −35% p90
+- [ ] Prefetch for aggressive orders too (the resting makers at the opposite best level)
 
 ## Layout
 

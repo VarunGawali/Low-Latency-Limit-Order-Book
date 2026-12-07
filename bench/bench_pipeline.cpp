@@ -19,7 +19,8 @@
 // The gateway can pace commands at a fixed rate (latency without queueing) or
 // flood (maximum sustained throughput, where latency is mostly queueing delay).
 //
-// Usage: lob_bench_pipeline [gateway_cpu engine_cpu publisher_cpu] [--high-priority]
+// Usage: lob_bench_pipeline [gateway_cpu engine_cpu publisher_cpu] [--high-priority] [--prefetch=N]
+//   --prefetch=N  engine look-ahead distance (default MatchingEngine::kDefaultPrefetchDistance, 0 = off)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -57,10 +58,13 @@ struct Result {
     std::uint64_t engine_stalls = 0;  // > 20 us gap between engine pops while work was queued
 };
 
+std::size_t g_prefetch = MatchingEngine::kDefaultPrefetchDistance;
+
 Result run(const std::vector<Command>& cmds, std::size_t warmup, double rate_mps) {
     auto in = std::make_unique<InRing>();
     auto out = std::make_unique<OutRing>();
     auto engine = std::make_unique<MatchingEngine>(BookConfig{.max_orders = std::size_t{1} << 20});
+    engine->set_prefetch_distance(g_prefetch);
     std::atomic<bool> stop{false};
     std::atomic<int> ready{0};
 
@@ -169,7 +173,9 @@ void report(const char* label, Result& r) {
 int main(int argc, char** argv) {
     bool high_priority = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--high-priority") high_priority = true;
+        const std::string_view a = argv[i];
+        if (a == "--high-priority") high_priority = true;
+        else if (a.rfind("--prefetch=", 0) == 0) g_prefetch = std::strtoull(argv[i] + 11, nullptr, 10);
     }
     if (high_priority) bench::raise_process_priority();
     if (argc > 3 && argv[1][0] != '-') {
@@ -187,8 +193,8 @@ int main(int argc, char** argv) {
 
     std::printf("Pipeline: gateway CPU %u -> engine CPU %u -> publisher CPU %u, TSC %.3f GHz\n", g_cpu_gw, g_cpu_eng,
                 g_cpu_pub, g_tpn);
-    std::printf("%zu commands (%zu warm-up), latencies in ns%s\n", cmds.size(), kWarmup,
-                high_priority ? ", process priority HIGH" : "");
+    std::printf("%zu commands (%zu warm-up), latencies in ns, engine prefetch distance %zu%s\n", cmds.size(),
+                kWarmup, g_prefetch, high_priority ? ", process priority HIGH" : "");
 
     for (double rate : {0.5, 1.0, 2.0}) {
         Result r = run(cmds, kWarmup, rate);

@@ -145,13 +145,73 @@ level barely change. The structural benefit is that **no operation allocates
 any more**, so latency no longer depends on the state of the heap.
 
 The remaining cost is mostly cache misses: about 200k resting orders (one
-64-byte cache line each, about 13 MB) plus a 32 MB id table don't fit in cache. Measuring that
-with hardware counters is the next step.
+64-byte cache line each, about 13 MB) plus a 32 MB id table don't fit in cache.
+The hardware counters below confirm this.
 
 Measured on Windows 11 (laptop, TSC 2.69 GHz), GCC 13.2 `-O3 -march=native`.
 Run-to-run variation is about ±10%, which is about the size of the v1 → v2
 change, so the per-operation differences above are the more reliable signal.
 Treat all of these as relative results, not absolute claims.
+
+### Hardware counters: v0 → v1 → v2 (Intel VTune)
+
+Counted on the CPU's performance-monitoring unit (i7-12700H performance core)
+with Intel VTune. Each version is built from its own commit but with today's
+benchmark harness, so all three run identical code apart from the order book.
+All three produce the same checksum, so they match orders identically.
+
+VTune counts the whole process, so each version is profiled twice:
+`--profile` (generate 1.2M messages, build a fresh book, replay the stream; 10
+repetitions) and `--gen-only` (the same without any order operations). The
+difference, divided by the 12M operations, is the cost of the order book
+alone. Median of 3 interleaved runs; run-to-run spread is under 5% for almost
+every counter.
+
+| per order operation | v0 | v1 | v2 | v0 → v2 |
+|---|---|---|---|---|
+| cycles | 427 | 144 | 94.5 | **−78%** |
+| instructions | 657 | 235 | 176 | −73% |
+| loads | 178 | 69.2 | 52.2 | −71% |
+| L1 load misses | 5.22 | 1.81 | 1.51 | **−71%** |
+| L2 load misses | 2.25 | 1.17 | 1.15 | **−49%** |
+| L3 load misses | 1.17 | 0.96 | 0.93 | −21% |
+| dTLB page walks | 0.69 | 1.06 | 1.05 | **+51%** |
+| branch mispredicts | 3.83 | 2.20 | 1.03 | −73% |
+| IPC | 1.54 | 1.63 | 1.86 | |
+
+**What the counters say:**
+- **v0 → v1 is the big step.** Replacing `unordered_map` (one heap node per
+  order, pointer-chasing buckets, periodic rehash) with the pool plus
+  open-addressing map removes about two thirds of all instructions, loads and
+  cache misses.
+- **The L1 miss *rate* did not improve** (2.9% → 2.6% → 2.9% of loads). The 71%
+  drop in L1 misses per operation comes from doing 71% fewer loads, not from
+  each load hitting the cache more often. Less work, not better locality.
+- **The remaining misses are the expensive kind.** In v2, 76% of L1 misses also
+  miss L2 (up from 43% in v0), and about 0.9 per operation go all the way to
+  DRAM: cancel-by-id jumps to a random slot in a 32 MB id table and a random
+  order in a 64 MB pool. That is the next target (smaller `Order`, a more
+  compact id table, prefetching).
+- **The pre-allocated pool costs TLB reach** (+51% page walks): v1/v2 spread
+  orders over ~100 MB of address space where v0's heap kept only live nodes
+  together. 2 MB pages would remove most of these walks.
+- **v1 → v2 (flat price ladder)** mostly cut branch mispredicts (−53%) and
+  instructions (−25%). Tree traversal in `std::map` is branchy; an array index
+  isn't.
+
+Reproduce (Windows, VTune installed, elevated PowerShell for the collection):
+
+```powershell
+$env:TMPDIR = "$env:LOCALAPPDATA\Temp\lobperf"; $env:BUILD_ONLY = 1; bash scripts/perf_compare.sh
+powershell -ExecutionPolicy Bypass -File scripts\vtune_compare.ps1     # run as administrator
+python tools\vtune_summary.py "$env:LOCALAPPDATA\Temp\lobperf\lob-perf-compare\vtune"
+```
+
+On Linux with PMU access, `scripts/perf_compare.sh` does the same with
+in-process `perf_event_open` counters (no VTune needed). WSL2 does **not**
+work for this: Hyper-V doesn't expose the PMU to the VM on this CPU (`dmesg`:
+"no PMU driver, software events only"), even with `hardwarePerformanceCounters`
+enabled.
 
 ## Inter-thread queue: lock-free SPSC vs. mutex
 
@@ -422,7 +482,8 @@ LOB_SERVER=build/lob_server python -m unittest discover -s marketdata -v
 - [ ] Re-run the pipeline on Linux with isolated cores to separate OS jitter from engine latency
 - [x] TCP order-entry gateway: binary protocol, `lob_server`, C++/Python clients, round-trip benchmark
 - [x] Market-data feed plus Python WebSocket server streaming depth and trades, with conflation and a live page
-- [ ] `perf stat` cache-miss profiling (Linux) before and after each optimization
+- [x] Hardware-counter profiling of v0/v1/v2 (Intel VTune; Linux `perf_event_open` script ready)
+- [ ] Attack the remaining DRAM misses on cancel (compact `Order`, smaller id table, prefetch) and TLB walks (2 MB pages)
 
 ## Layout
 

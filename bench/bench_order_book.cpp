@@ -24,8 +24,16 @@
 
 #include "lob/order_book.hpp"
 #include "lob/timing.hpp"
+#include "perf_counters.hpp"
 #include "platform.hpp"
 #include "workload.hpp"
+
+// Constructor arguments for the book. Overridable so scripts/perf_compare.sh
+// can build this same harness against older OrderBook versions:
+//   v0: (empty)    v1: std::size_t{1} << 20    v2+: the default below
+#ifndef LOB_BOOK_ARGS
+#define LOB_BOOK_ARGS BookConfig{.max_orders = std::size_t{1} << 20}
+#endif
 
 using namespace lob;
 
@@ -43,13 +51,56 @@ double percentile(const std::vector<double>& sorted, double p) {
 
 }  // namespace
 
+// Profiling mode for external profilers (VTune, perf stat) that count the whole
+// process. Runs only what matters: generate the messages once, then for each
+// repetition build a fresh book and replay the stream through it. No latency
+// timing, calibration or CSV output, which would add noise.
+//   --profile          generation + book construction + all order operations
+//   --gen-only         identical, but skips the order operations
+// counts(--profile) - counts(--gen-only) = cost of the order operations alone.
+int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
+    bench::pin_current_thread(2);
+    std::uint64_t sink = 0;
+    for (int rep = 0; rep < reps; ++rep) {
+        OrderBook book{LOB_BOOK_ARGS};
+        if (!gen_only) {
+            for (const Msg& m : msgs) {
+                ExecResult r;
+                switch (m.op) {
+                    case Op::Add:
+                    case Op::Aggress: r = book.add_order(m.id, m.side, OrderType::Limit, m.price, m.qty); break;
+                    case Op::Cancel:  r = book.cancel_order(m.id); break;
+                }
+                sink += r.filled;
+            }
+        }
+        sink += book.order_count();
+    }
+    std::printf("PROFILE mode=%s reps=%d ops=%zu checksum=%llu\n", gen_only ? "gen-only" : "full", reps,
+                gen_only ? std::size_t{0} : msgs.size() * static_cast<std::size_t>(reps),
+                static_cast<unsigned long long>(sink));
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    // Positional: [samples] [csv_path]; flags anywhere: --profile, --gen-only, --reps=N
+    std::vector<std::string> pos;
+    bool profile = false, gen_only = false;
+    int reps = 10;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--profile") profile = true;
+        else if (a == "--gen-only") profile = gen_only = true;
+        else if (a.rfind("--reps=", 0) == 0) reps = std::atoi(a.c_str() + 7);
+        else pos.push_back(a);
+    }
     const std::size_t warmup  = 200'000;
-    const std::size_t samples = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1'000'000;
-    const std::string csv_path = argc > 2 ? argv[2] : "latencies.csv";
+    const std::size_t samples = !pos.empty() ? std::strtoull(pos[0].c_str(), nullptr, 10) : 1'000'000;
+    const std::string csv_path = pos.size() > 1 ? pos[1] : "latencies.csv";
 
     std::printf("Generating %zu messages...\n", warmup + samples);
     const auto msgs = generate(warmup + samples, 42);
+    if (profile) return run_profile(msgs, reps, gen_only);
 
     const bool pinned = bench::pin_current_thread(2);
     const double ticks_per_ns = lob::timing::calibrate_ticks_per_ns();
@@ -67,29 +118,36 @@ int main(int argc, char** argv) {
         overhead_ticks = d[d.size() / 2];
     }
 
-    OrderBook book(BookConfig{.max_orders = std::size_t{1} << 20});  // >= max resting orders this workload reaches
+    OrderBook book{LOB_BOOK_ARGS};  // capacity >= max resting orders this workload reaches
     std::vector<std::uint64_t> ticks;
     std::vector<Op> ops;
     ticks.reserve(samples);
     ops.reserve(samples);
+    bench::PerfCounters counters;
 
     std::uint64_t sink = 0;  // prevents the optimizer from discarding work
-    for (std::size_t i = 0; i < msgs.size(); ++i) {
-        const Msg& m = msgs[i];
-        const auto t0 = lob::timing::rdtsc();
+    const auto apply = [&](const Msg& m) {
         ExecResult r;
         switch (m.op) {
             case Op::Add:
             case Op::Aggress: r = book.add_order(m.id, m.side, OrderType::Limit, m.price, m.qty); break;
             case Op::Cancel:  r = book.cancel_order(m.id); break;
         }
-        const auto t1 = lob::timing::rdtsc();
         sink += r.filled;
-        if (i >= warmup) {
-            ticks.push_back(t1 - t0);
-            ops.push_back(m.op);
-        }
+    };
+
+    for (std::size_t i = 0; i < warmup; ++i) apply(msgs[i]);
+
+    counters.start();  // hardware counters cover the measured loop only
+    for (std::size_t i = warmup; i < msgs.size(); ++i) {
+        const Msg& m = msgs[i];
+        const auto t0 = lob::timing::rdtsc();
+        apply(m);
+        const auto t1 = lob::timing::rdtsc();
+        ticks.push_back(t1 - t0);
+        ops.push_back(m.op);
     }
+    counters.stop();
 
     std::vector<double> lat(ticks.size());
     for (std::size_t i = 0; i < ticks.size(); ++i) {
@@ -119,6 +177,27 @@ int main(int argc, char** argv) {
     std::printf("  p99    %8.0f ns\n", percentile(sorted, 99));
     std::printf("  p99.9  %8.0f ns\n", percentile(sorted, 99.9));
     std::printf("  max    %8.0f ns\n", sorted.back());
+    // Hardware counters, normalized per operation (also printed as
+    // machine-readable "PERF name value" lines for scripts/perf_compare.sh).
+    const auto readings = counters.read();
+    if (counters.any_available()) {
+        std::printf("\nHardware counters, measured loop only (per operation):\n");
+        const double n = static_cast<double>(samples);
+        for (const auto& r : readings) {
+            if (r.available) {
+                std::printf("  %-18s %10.2f%s\n", r.name, r.value / n, r.multiplexed ? "  (multiplexed, scaled)" : "");
+            } else {
+                std::printf("  %-18s %10s\n", r.name, "n/a");
+            }
+        }
+        for (const auto& r : readings) {
+            if (r.available) std::printf("PERF %s %.0f\n", r.name, r.value);
+        }
+        std::printf("PERF ops %zu\n", samples);
+    } else {
+        std::printf("\nHardware counters: unavailable on this platform/VM\n");
+    }
+
     std::printf("\nResting orders at end: %zu   (checksum %llu)\n", book.order_count(),
                 static_cast<unsigned long long>(sink));
     std::printf("Raw samples written to %s\n", csv_path.c_str());

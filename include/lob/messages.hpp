@@ -24,6 +24,7 @@ struct Command {
     OrderId       id     = 0;
     Price         price  = 0;     // New: limit price; Modify: new price
     std::uint64_t t_client = 0;   // TSC when the gateway sent it (latency tracing)
+    std::uint64_t user_ref = 0;   // opaque client tag, echoed on the Exec report
 };
 
 enum class EventType : std::uint8_t {
@@ -37,12 +38,14 @@ struct Event {
     Status        status    = Status::Rejected;   // Exec only
     RejectReason  reason    = RejectReason::None; // Exec only
     Side          side      = Side::Buy;          // taker side for trades
+    CommandType   cmd       = CommandType::New;   // Exec only: which command this answers
     Quantity      qty       = 0;                  // Trade: fill size; Exec: total filled
     Quantity      remaining = 0;                  // Exec: open qty after the command
     OrderId       id        = 0;                  // Exec: the command's order; Trade: taker
     OrderId       maker_id  = 0;                  // Trade only
     Price         price     = 0;                  // Trade only
     std::uint64_t seq       = 0;                  // engine-wide event sequence number
+    std::uint64_t user_ref  = 0;                  // Exec only: echoed from the Command
 
     // Latency tracing (TSC ticks), copied onto the Exec report.
     std::uint64_t t_client     = 0;

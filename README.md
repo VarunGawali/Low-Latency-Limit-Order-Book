@@ -2,8 +2,8 @@
 
 A single-instrument limit order book and matching engine in C++20, with
 price-time priority, built to be measured and then optimized step by step.
-Python is used for tooling: latency analysis now, WebSocket market-data
-streaming later.
+Clients connect over TCP with a compact binary protocol. Python is used
+for tooling: a protocol client and latency analysis.
 
 > Status: **v2**. Price levels live in a flat per-tick array, orders in a
 > pre-allocated pool, and order lookup goes through a fixed-size
@@ -21,7 +21,8 @@ streaming later.
 - Fixed capacity and price band (`BookConfig`), with pre-trade `BookFull` / `InvalidPrice` rejects
 - Lock-free SPSC ring buffer for passing messages between threads
 - Threaded pipeline: gateway → matching engine → publisher, connected by SPSC rings, with per-stage latency tracing
-- 52 GoogleTest cases, including randomized differential and invariant tests
+- TCP order-entry server (`lob_server`) with a binary protocol, maker/taker fills, cancel-on-disconnect, plus C++ and Python clients
+- 63 GoogleTest cases, including randomized differential, invariant and loopback-TCP tests
 - Per-operation latency benchmark (fenced `rdtsc`, pinned thread) with percentiles and raw CSV
 
 ## Design
@@ -261,6 +262,88 @@ Production systems remove most of this tail with dedicated cores (Linux
 `isolcpus`/`nohz_full`, IRQ affinity, real-time scheduling). None of that is
 available on a Windows laptop, so these tail numbers are an upper bound.
 
+## TCP order entry
+
+```bash
+./build/lob_server 9000                        # gateway + engine; Ctrl+C to stop
+python tools/order_client.py 127.0.0.1 9000    # demo: rest, sweep two levels, fills to both sides, cancel
+```
+
+```
+client ─TCP─▶ gateway thread ─SPSC─▶ engine thread ─SPSC─▶ gateway thread ─TCP─▶ client
+```
+
+**Protocol** ([`protocol.hpp`](include/lob/net/protocol.hpp)): fixed-size,
+packed, little-endian binary messages, similar in spirit to NASDAQ OUCH. Every
+message starts with `{u16 length, u8 type}`, so the receiver can split the TCP
+byte stream into messages.
+
+| direction | message | bytes |
+|---|---|---|
+| client → server | `N` NewOrder, `X` Cancel, `M` Modify | 36 / 20 / 36 |
+| server → client | `E` ExecReport (exactly one per request), `F` Fill (one per execution, sent to each side) | 32 / 36 |
+
+**Gateway** ([`gateway.cpp`](src/gateway.cpp)): one thread runs a
+non-blocking `poll` loop. It is the only producer of the engine's input ring
+and the only consumer of its output ring, so both stay single-producer/
+single-consumer. What it handles:
+- **Client order ids**: each session uses its own ids, which the gateway maps
+  to engine-wide ids. A duplicate id, or a cancel/modify of an unknown id, is
+  rejected locally without reaching the engine.
+- **Fills to both sides**: the resting order gets `liquidity = A` (added), the
+  aggressor gets `R` (removed), and both carry the same `match_id`.
+- **Cancel-on-disconnect**: a dropped session's resting orders are cancelled,
+  so a crashed client doesn't leave stale quotes in the book.
+- **Robustness**: a malformed message drops only that session. A client that
+  stops reading is cut off once 4 MB of output is queued. If the engine backs
+  up, the gateway keeps draining engine events while it waits, so the two
+  threads can't deadlock.
+- `TCP_NODELAY` on both ends. Nagle's algorithm would otherwise hold small
+  messages back to batch them, adding milliseconds.
+
+Tests ([`test_gateway.cpp`](tests/test_gateway.cpp)) run real sockets on an
+OS-assigned port: fills to both sessions, modify, local rejects, id reuse,
+**messages split one byte per TCP segment** and coalesced into one write, a
+malformed session not affecting others, cancel-on-disconnect, and a
+10k-order pipelined burst answered in order. All of this passed 20 repeats in
+a row.
+
+### Round-trip latency over loopback
+
+```bash
+./build/lob_bench_gateway
+```
+
+The client stamps `rdtsc` into `user_ref`, and the gateway echoes it on the
+ExecReport. 100k measured requests per run of the shared order flow. The
+gateway busy-polls, and all threads are pinned. Two runs, in µs:
+
+| client mode | throughput | p50 | p90 | p99 |
+|---|---|---|---|---|
+| blocking receive, paced 10k/s | 10k/s | 53 | ~415 | ~1,400 |
+| **busy-poll receive**, paced 10k/s | 10k/s | **40** | **50** | 255–305 |
+| blocking, flood, 1 message per `send()` | ~105k/s | – | – | – |
+| busy-poll, flood, **16 messages per `send()`** | **710–780k/s** | 98–108 | 170–210 | ~1,600 |
+
+**Where the time goes:**
+- **The kernel TCP stack sets the floor.** About 40 µs round trip at best,
+  against about 0.8 µs for the same path through in-process rings. The engine
+  is not the limit; it sustains 2.7M commands/s.
+- **Thread wake-ups dominate the tail.** A receiver that sleeps in `recv()`
+  pays the OS wake-up on every message (p90 about 415 µs). Busy-polling cuts
+  p90 to 50 µs.
+- **System-call cost caps throughput.** One `send()` per message saturates at
+  about 105k requests/s. Batching 16 messages per call gives about 750k/s with
+  the same gateway, so per-call kernel overhead is the bottleneck.
+- **Trade-off found along the way:** with busy-poll on, a sender thread and a
+  receiver thread spinning on the same socket contend inside the Windows
+  kernel. Unbatched sender throughput dropped to about 40k/s. A production
+  client would use one thread doing non-blocking I/O for both directions.
+
+This is why trading firms use kernel-bypass networking (Solarflare
+Onload/`ef_vi`, DPDK) for order entry. Linux loopback is also typically
+several times faster than Windows'.
+
 ## Roadmap
 
 - [x] **v0**: correct price-time matching engine, tests, benchmark harness
@@ -270,17 +353,18 @@ available on a Windows laptop, so these tail numbers are an upper bound.
 - [x] Lock-free SPSC ring buffer, benchmarked against a mutex-guarded ring
 - [x] Threaded pipeline: gateway → SPSC → matching engine → SPSC → publisher, with per-stage latency tracing
 - [ ] Re-run the pipeline on Linux with isolated cores to separate OS jitter from engine latency
-- [ ] TCP order-entry gateway (binary protocol) plus end-to-end latency
+- [x] TCP order-entry gateway: binary protocol, `lob_server`, C++/Python clients, round-trip benchmark
 - [ ] Python WebSocket server streaming depth snapshots and trades
 - [ ] `perf stat` cache-miss profiling (Linux) before and after each optimization
 
 ## Layout
 
 ```
-include/lob/   public headers (types, order, events, order_book)
-src/           order book implementation and demo
-tests/         GoogleTest unit tests
-bench/         order book and queue benchmarks
-tools/         Python analysis scripts
+include/lob/      order book, memory structures, SPSC ring, matching engine
+include/lob/net/  wire protocol, sockets, TCP gateway, client
+src/              order book, gateway, lob_server, demo
+tests/            GoogleTest unit and integration tests
+bench/            order book, queue, pipeline and TCP benchmarks
+tools/            Python protocol client and latency analysis
 scripts/       build helpers
 ```

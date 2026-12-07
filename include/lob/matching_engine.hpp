@@ -54,6 +54,8 @@ public:
         x.status       = r.status;
         x.reason       = r.reason;
         x.side         = c.side;
+        x.cmd          = c.type;
+        x.user_ref     = c.user_ref;
         x.qty          = r.filled;
         x.remaining    = r.remaining;
         x.id           = c.id;

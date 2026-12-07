@@ -34,8 +34,19 @@ target_link_libraries(lob PUBLIC lob_options)
 
 find_package(Threads REQUIRED)
 
+# ---- networking: TCP order-entry gateway ----
+add_library(lob_net src/gateway.cpp)
+target_link_libraries(lob_net PUBLIC lob Threads::Threads)
+if(WIN32)
+  target_compile_definitions(lob_net PUBLIC _WIN32_WINNT=0x0A00)  # WSAPoll needs Vista+
+  target_link_libraries(lob_net PUBLIC ws2_32)
+endif()
+
 add_executable(lob_demo src/main.cpp)
 target_link_libraries(lob_demo PRIVATE lob)
+
+add_executable(lob_server src/server_main.cpp)
+target_link_libraries(lob_server PRIVATE lob_net)
 
 # ---- tests ----
 if(LOB_BUILD_TESTS)
@@ -50,8 +61,8 @@ if(LOB_BUILD_TESTS)
 
   enable_testing()
   add_executable(lob_tests tests/test_order_book.cpp tests/test_memory.cpp tests/test_price_ladder.cpp
-                           tests/test_spsc_ring.cpp tests/test_pipeline.cpp)
-  target_link_libraries(lob_tests PRIVATE lob GTest::gtest_main Threads::Threads)
+                           tests/test_spsc_ring.cpp tests/test_pipeline.cpp tests/test_gateway.cpp)
+  target_link_libraries(lob_tests PRIVATE lob lob_net GTest::gtest_main Threads::Threads)
   include(GoogleTest)
   gtest_discover_tests(lob_tests)
 endif()
@@ -66,4 +77,7 @@ if(LOB_BUILD_BENCH)
 
   add_executable(lob_bench_pipeline bench/bench_pipeline.cpp)
   target_link_libraries(lob_bench_pipeline PRIVATE lob Threads::Threads)
+
+  add_executable(lob_bench_gateway bench/bench_gateway.cpp)
+  target_link_libraries(lob_bench_gateway PRIVATE lob_net)
 endif()

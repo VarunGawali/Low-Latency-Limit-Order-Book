@@ -1,0 +1,359 @@
+#include "lob/net/gateway.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include "lob/timing.hpp"
+
+namespace lob::net {
+
+namespace {
+
+constexpr std::size_t kReadBuffer = 64 * 1024;
+
+std::uint8_t request_code(CommandType c) {
+    switch (c) {
+        case CommandType::New:    return static_cast<std::uint8_t>(MsgType::NewOrder);
+        case CommandType::Cancel: return static_cast<std::uint8_t>(MsgType::Cancel);
+        case CommandType::Modify: return static_cast<std::uint8_t>(MsgType::Modify);
+    }
+    return 0;
+}
+
+}  // namespace
+
+TcpGateway::TcpGateway(ToEngine& to_engine, FromEngine& from_engine, const GatewayConfig& cfg)
+    : to_engine_(to_engine), from_engine_(from_engine), cfg_(cfg) {}
+
+TcpGateway::~TcpGateway() {
+    for (auto& s : sessions_) {
+        if (s->open) close_socket(s->sock);
+    }
+    close_socket(listener_);
+}
+
+bool TcpGateway::listen() {
+    listener_ = listen_tcp(cfg_.host, cfg_.port);
+    if (listener_ == kInvalidSocket) return false;
+    port_ = local_port(listener_);
+    return true;
+}
+
+void TcpGateway::run(const std::atomic<bool>& stop) {
+    std::vector<pollfd_t> fds;
+    std::vector<std::uint32_t> owner;  // fds[k + 1] belongs to sessions_[owner[k]]
+
+    while (!stop.load(std::memory_order_acquire)) {
+        fds.clear();
+        owner.clear();
+        pollfd_t lp{};
+        lp.fd = listener_;
+        lp.events = POLLRDNORM;
+        fds.push_back(lp);
+        for (std::uint32_t i = 0; i < sessions_.size(); ++i) {
+            const Session& s = *sessions_[i];
+            if (!s.open) continue;
+            pollfd_t p{};
+            p.fd = s.sock;
+            p.events = POLLRDNORM;
+            if (s.out_off < s.out.size()) p.events |= POLLWRNORM;
+            fds.push_back(p);
+            owner.push_back(i);
+        }
+
+        // Block briefly only when nothing is in flight. While the engine owes
+        // us reports we busy-poll so they go out immediately.
+        const bool busy = in_flight_ > 0 || cfg_.idle_poll_ms == 0;
+        const int ready = poll_sockets(fds.data(), fds.size(), busy ? 0 : cfg_.idle_poll_ms);
+
+        if (ready > 0) {
+            if (fds[0].revents & POLLRDNORM) accept_new();
+            for (std::size_t k = 0; k < owner.size(); ++k) {
+                const std::uint32_t idx = owner[k];
+                if (!sessions_[idx]->open) continue;
+                if (fds[k + 1].revents & (POLLRDNORM | POLLHUP | POLLERR)) {
+                    if (!read_session(idx)) close_session(idx);
+                }
+            }
+        }
+
+        drain_events();
+        for (std::uint32_t i = 0; i < sessions_.size(); ++i) {
+            Session& s = *sessions_[i];
+            if (s.open && s.out_off < s.out.size() && !flush(i)) close_session(i);
+        }
+    }
+}
+
+void TcpGateway::accept_new() {
+    for (;;) {
+        const socket_t sock = ::accept(listener_, nullptr, nullptr);
+        if (sock == kInvalidSocket) return;  // would block: no more pending connections
+        set_nonblocking(sock);
+        set_nodelay(sock);
+        auto s = std::make_unique<Session>();
+        s->sock = sock;
+        s->open = true;
+        s->in.resize(kReadBuffer);
+        sessions_.push_back(std::move(s));
+        ++stats_.sessions_accepted;
+    }
+}
+
+bool TcpGateway::read_session(std::uint32_t idx) {
+    Session& s = *sessions_[idx];
+    for (;;) {
+        const long n = recv_some(s.sock, s.in.data() + s.in_len, s.in.size() - s.in_len);
+        if (n == -2) return true;  // drained the socket
+        if (n <= 0) return false;  // peer closed or error
+        s.in_len += static_cast<std::size_t>(n);
+
+        // TCP is a byte stream: a read can hold several messages, or end in
+        // the middle of one. Consume whole frames and keep the remainder.
+        std::size_t off = 0;
+        for (;;) {
+            const Frame f = peek_frame(s.in.data() + off, s.in_len - off);
+            if (f.status == FrameStatus::Incomplete) break;
+            if (f.status == FrameStatus::Invalid || !handle_message(idx, f.type, s.in.data() + off)) {
+                ++stats_.protocol_errors;
+                return false;
+            }
+            ++stats_.messages_in;
+            off += f.length;
+        }
+        if (off > 0) {
+            std::memmove(s.in.data(), s.in.data() + off, s.in_len - off);
+            s.in_len -= off;
+        }
+    }
+}
+
+bool TcpGateway::handle_message(std::uint32_t idx, MsgType type, const char* msg) {
+    Session& s = *sessions_[idx];
+    switch (type) {
+        case MsgType::NewOrder: {
+            const auto m = read_as<NewOrderMsg>(msg);
+            if (m.side > 1 || m.order_type > 1) return false;
+            const std::uint64_t cl = m.client_order_id;
+            if (s.by_client.count(cl) != 0) {
+                local_reject(idx, cl, type, RejectReason::DuplicateId, m.user_ref);
+                return true;
+            }
+            const OrderId oid = next_order_id_++;
+            const Side side = m.side == 0 ? Side::Buy : Side::Sell;
+            s.by_client.emplace(cl, oid);
+            live_.emplace(oid, LiveOrder{idx, cl, side, m.qty, 1, false});
+
+            Command c;
+            c.type     = CommandType::New;
+            c.side     = side;
+            c.otype    = m.order_type == 0 ? OrderType::Limit : OrderType::Market;
+            c.qty      = m.qty;
+            c.id       = oid;
+            c.price    = m.price;
+            c.user_ref = m.user_ref;
+            push_command(c);
+            return true;
+        }
+        case MsgType::Cancel:
+        case MsgType::Modify: {
+            std::uint64_t cl, ref;
+            Command c;
+            if (type == MsgType::Cancel) {
+                const auto m = read_as<CancelMsg>(msg);
+                cl = m.client_order_id;
+                ref = m.user_ref;
+                c.type = CommandType::Cancel;
+            } else {
+                const auto m = read_as<ModifyMsg>(msg);
+                cl = m.client_order_id;
+                ref = m.user_ref;
+                c.type = CommandType::Modify;
+                c.price = m.price;
+                c.qty = m.qty;
+            }
+            const auto it = s.by_client.find(cl);
+            if (it == s.by_client.end()) {
+                local_reject(idx, cl, type, RejectReason::UnknownOrder, ref);
+                return true;
+            }
+            LiveOrder& lo = live_.at(it->second);
+            ++lo.pending;
+            c.id = it->second;
+            c.side = lo.side;
+            c.user_ref = ref;
+            push_command(c);
+            return true;
+        }
+        default:
+            return false;  // server-to-client message types are not valid input
+    }
+}
+
+void TcpGateway::push_command(const Command& c_in) {
+    Command c = c_in;
+    c.t_client = timing::rdtsc();
+    // If the engine is backed up it may itself be waiting on a full outbound
+    // ring. Draining events while we wait breaks that cycle (no deadlock).
+    while (!to_engine_.try_push(c)) drain_events();
+    ++in_flight_;
+    ++stats_.commands_sent;
+}
+
+std::size_t TcpGateway::drain_events() {
+    Event e;
+    std::size_t n = 0;
+    while (from_engine_.try_pop(e)) {
+        on_event(e);
+        ++n;
+    }
+    return n;
+}
+
+void TcpGateway::on_event(const Event& e) {
+    if (e.type == EventType::Trade) {
+        send_fill(e.id, e, 'R');        // taker removed liquidity
+        send_fill(e.maker_id, e, 'A');  // maker added it
+        const auto it = live_.find(e.maker_id);
+        if (it != live_.end()) {
+            LiveOrder& m = it->second;
+            m.remaining -= std::min(m.remaining, e.qty);
+            if (m.remaining == 0) {
+                m.done = true;
+                maybe_forget(e.maker_id);
+            }
+        }
+        return;
+    }
+
+    --in_flight_;
+    const auto it = live_.find(e.id);
+    if (it == live_.end()) return;
+    LiveOrder& lo = it->second;
+    if (lo.pending > 0) --lo.pending;
+
+    switch (e.status) {
+        case Status::Accepted:
+        case Status::PartiallyFilled:
+        case Status::Modified:
+            lo.remaining = e.remaining;
+            if (lo.remaining == 0) lo.done = true;  // e.g. partially filled market order
+            break;
+        case Status::Filled:
+        case Status::Cancelled:
+            lo.remaining = 0;
+            lo.done = true;
+            break;
+        case Status::Rejected:
+            // A rejected new order never existed. A rejected cancel/modify
+            // leaves the order as it was.
+            if (e.cmd == CommandType::New) lo.done = true;
+            break;
+    }
+
+    if (sessions_[lo.session]->open) {
+        auto r = make<ExecReportMsg>(MsgType::ExecReport);
+        r.client_order_id = lo.client_order_id;
+        r.request   = request_code(e.cmd);
+        r.status    = static_cast<std::uint8_t>(e.status);
+        r.reason    = static_cast<std::uint8_t>(e.reason);
+        r.filled    = e.qty;
+        r.remaining = e.remaining;
+        r.user_ref  = e.user_ref;
+        enqueue(lo.session, &r, sizeof r);
+        ++stats_.exec_reports_out;
+    }
+    maybe_forget(e.id);
+}
+
+void TcpGateway::send_fill(OrderId oid, const Event& t, char liquidity) {
+    const auto it = live_.find(oid);
+    if (it == live_.end() || !sessions_[it->second.session]->open) return;
+    auto f = make<FillMsg>(MsgType::Fill);
+    f.client_order_id = it->second.client_order_id;
+    f.side      = it->second.side == Side::Buy ? 0 : 1;
+    f.liquidity = static_cast<std::uint8_t>(liquidity);
+    f.qty       = t.qty;
+    f.price     = t.price;
+    f.match_id  = t.seq;
+    enqueue(it->second.session, &f, sizeof f);
+    ++stats_.fills_out;
+}
+
+void TcpGateway::maybe_forget(OrderId oid) {
+    const auto it = live_.find(oid);
+    if (it == live_.end() || !it->second.done || it->second.pending != 0) return;
+    Session& s = *sessions_[it->second.session];
+    const auto bc = s.by_client.find(it->second.client_order_id);
+    if (bc != s.by_client.end() && bc->second == oid) s.by_client.erase(bc);  // client id may be reused now
+    live_.erase(it);
+}
+
+void TcpGateway::local_reject(std::uint32_t idx, std::uint64_t cl, MsgType request, RejectReason reason,
+                              std::uint64_t ref) {
+    auto r = make<ExecReportMsg>(MsgType::ExecReport);
+    r.client_order_id = cl;
+    r.request  = static_cast<std::uint8_t>(request);
+    r.status   = static_cast<std::uint8_t>(Status::Rejected);
+    r.reason   = static_cast<std::uint8_t>(reason);
+    r.user_ref = ref;
+    enqueue(idx, &r, sizeof r);
+    ++stats_.local_rejects;
+    ++stats_.exec_reports_out;
+}
+
+void TcpGateway::close_session(std::uint32_t idx) {
+    Session& s = *sessions_[idx];
+    if (!s.open) return;
+    s.open = false;
+    close_socket(s.sock);
+    s.sock = kInvalidSocket;
+    s.in.clear();
+    s.in.shrink_to_fit();
+    s.out.clear();
+    s.out.shrink_to_fit();
+    s.out_off = 0;
+
+    // Cancel-on-disconnect. Collect first: pushing commands can drain events,
+    // which may erase entries from by_client while we iterate.
+    std::vector<OrderId> to_cancel;
+    for (const auto& [cl, oid] : s.by_client) {
+        const auto it = live_.find(oid);
+        if (it != live_.end() && !it->second.done) to_cancel.push_back(oid);
+    }
+    for (const OrderId oid : to_cancel) {
+        const auto it = live_.find(oid);
+        if (it == live_.end() || it->second.done) continue;
+        ++it->second.pending;
+        Command c;
+        c.type = CommandType::Cancel;
+        c.id = oid;
+        c.side = it->second.side;
+        push_command(c);
+        ++stats_.cancel_on_disconnect;
+    }
+}
+
+void TcpGateway::enqueue(std::uint32_t idx, const void* msg, std::size_t len) {
+    Session& s = *sessions_[idx];
+    const char* p = static_cast<const char*>(msg);
+    s.out.insert(s.out.end(), p, p + len);
+}
+
+bool TcpGateway::flush(std::uint32_t idx) {
+    Session& s = *sessions_[idx];
+    while (s.out_off < s.out.size()) {
+        const long n = send_some(s.sock, s.out.data() + s.out_off, s.out.size() - s.out_off);
+        if (n == -2) break;  // socket buffer full; POLLWRNORM will tell us when to retry
+        if (n < 0) return false;
+        s.out_off += static_cast<std::size_t>(n);
+    }
+    if (s.out_off == s.out.size()) {
+        s.out.clear();  // keeps capacity: no reallocation on the next burst
+        s.out_off = 0;
+        return true;
+    }
+    return s.out.size() - s.out_off <= cfg_.max_out_buffer;  // slow consumer: drop it
+}
+
+}  // namespace lob::net

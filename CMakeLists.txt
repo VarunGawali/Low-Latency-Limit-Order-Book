@@ -28,9 +28,12 @@ else()
 endif()
 
 # ---- core library ----
-add_library(lob src/order_book.cpp)
+add_library(lob src/order_book.cpp src/huge_alloc.cpp)
 target_include_directories(lob PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lob PUBLIC lob_options)
+if(WIN32)
+  target_link_libraries(lob PUBLIC advapi32)  # token privileges for large pages
+endif()
 
 find_package(Threads REQUIRED)
 

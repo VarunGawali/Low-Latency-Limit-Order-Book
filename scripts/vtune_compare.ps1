@@ -1,12 +1,15 @@
-# Collect hardware-event profiles of the order book (v0, v1, v2) with Intel VTune.
+# Collect hardware-event profiles of every built order-book version (v0, v1, ...)
+# with Intel VTune.
 #
 # Must run in an ELEVATED PowerShell (VTune needs administrator rights on
 # Windows to read the CPU's performance counters).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\vtune_compare.ps1 [-Runs 3] [-Reps 10]
+#   powershell -ExecutionPolicy Bypass -File scripts\vtune_compare.ps1 [-Runs 3] [-Reps 10] [-Versions v2,v3]
 #
-# Prerequisite: the three benchmark builds from
+# Prerequisite: the benchmark builds from
 #   BUILD_ONLY=1 TMPDIR=<work parent> bash scripts/perf_compare.sh
+#
+# Set LOB_NO_LARGE_PAGES=1 before running to profile v3+ without large pages.
 #
 # For each run, version and mode it profiles:
 #   lob_bench --profile   generation + book construction + all order operations
@@ -17,16 +20,25 @@ param(
     [int]$Runs = 3,
     [int]$Reps = 10,
     [string]$Work = "$env:LOCALAPPDATA\Temp\lobperf\lob-perf-compare",
-    [string]$VTune = "C:\Program Files (x86)\Intel\oneAPI\vtune\latest\bin64\vtune.exe"
+    [string]$VTune = "C:\Program Files (x86)\Intel\oneAPI\vtune\latest\bin64\vtune.exe",
+    [string[]]$Versions = @()   # default: every v* directory with a lob_bench.exe
 )
 $ErrorActionPreference = "Stop"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw "Run this from an elevated PowerShell (Run as administrator)." }
-foreach ($v in "v0", "v1", "v2") {
+# "powershell -File" passes "-Versions v3,v4" as one string: split it.
+$Versions = @($Versions | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Versions.Count -eq 0) {
+    $Versions = @(Get-ChildItem $Work -Directory | Where-Object { $_.Name -match '^v\d+$' -and
+                  (Test-Path (Join-Path $_.FullName "lob_bench.exe")) } | Sort-Object Name | ForEach-Object Name)
+}
+if ($Versions.Count -eq 0) { throw "No builds found under $Work - build first." }
+foreach ($v in $Versions) {
     if (-not (Test-Path "$Work\$v\lob_bench.exe")) { throw "Missing $Work\$v\lob_bench.exe - build first." }
 }
+Write-Host "profiling versions: $($Versions -join ', ')"
 
 # Sample-after values are chosen so every event gets thousands of samples.
 $events = @(
@@ -53,19 +65,44 @@ $log = Join-Path $out "collect.log"
 # failures are detected through $LASTEXITCODE instead.
 $ErrorActionPreference = "Continue"
 
-for ($r = 1; $r -le $Runs; $r++) {
-    foreach ($v in "v0", "v1", "v2") {          # interleaved so drift hits every version
-        foreach ($mode in "profile", "gen-only") {
-            $tag = "$v-$mode-$r"
-            Write-Host "[$r/$Runs] $v $mode"
-            $res = Join-Path $out $tag
-            & $VTune -collect-with runsa -knob event-config=$events -result-dir $res -quiet `
-                -- "$Work\$v\lob_bench.exe" "--$mode" "--reps=$Reps" *>> $log
-            if ($LASTEXITCODE -ne 0) { throw "VTune collection failed for $tag (exit $LASTEXITCODE); see $log" }
-            & $VTune -report hw-events -result-dir $res -group-by process -format csv `
-                -csv-delimiter comma -report-output (Join-Path $out "$tag.csv") *>> $log
-            if ($LASTEXITCODE -ne 0) { throw "VTune report failed for $tag (exit $LASTEXITCODE); see $log" }
+# One line per profile in a plain UTF-8 file, so the outcome of every step
+# survives even if this window closes. A failed profile is retried once, then
+# skipped; tools/vtune_summary.py ignores incomplete profile/gen-only pairs.
+$status = Join-Path $out "status.txt"
+function Write-Status([string]$line) {
+    Add-Content -Path $status -Value ("{0:HH:mm:ss} {1}" -f (Get-Date), $line) -Encoding utf8
+    Write-Host $line
+}
+
+function Invoke-Profile([string]$v, [string]$mode, [string]$tag) {
+    $res = Join-Path $out $tag
+    if (Test-Path $res) { Remove-Item -Recurse -Force $res }
+    & $VTune -collect-with runsa -knob event-config=$events -result-dir $res -quiet `
+        -- "$Work\$v\lob_bench.exe" "--$mode" "--reps=$Reps" *>> $log
+    if ($LASTEXITCODE -ne 0) { return "collect exit $LASTEXITCODE" }
+    & $VTune -report hw-events -result-dir $res -group-by process -format csv `
+        -csv-delimiter comma -report-output (Join-Path $out "$tag.csv") *>> $log
+    if ($LASTEXITCODE -ne 0) { return "report exit $LASTEXITCODE" }
+    return ""
+}
+
+try {
+    Write-Status "start: versions $($Versions -join ',') runs $Runs reps $Reps large-pages-disabled=$($env:LOB_NO_LARGE_PAGES)"
+    for ($r = 1; $r -le $Runs; $r++) {
+        foreach ($v in $Versions) {                 # interleaved so drift hits every version
+            foreach ($mode in "profile", "gen-only") {
+                $tag = "$v-$mode-$r"
+                $err = Invoke-Profile $v $mode $tag
+                if ($err) {
+                    Write-Status "RETRY $tag ($err)"
+                    $err = Invoke-Profile $v $mode $tag
+                }
+                if ($err) { Write-Status "FAIL $tag ($err)" } else { Write-Status "ok   $tag" }
+            }
         }
     }
+    Write-Status "done: results in $out"
+} catch {
+    Write-Status "ABORT: $($_.Exception.Message)"
+    exit 1
 }
-Write-Host "done: results in $out"

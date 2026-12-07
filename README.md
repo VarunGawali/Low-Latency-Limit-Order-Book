@@ -7,10 +7,12 @@ streams the live book to browsers over WebSocket.
 
 ![Live order book streamed over WebSocket](docs/live-order-book.jpg)
 
-> Status: **v2**. Price levels live in a flat per-tick array, orders in a
-> pre-allocated pool, and order lookup goes through a fixed-size
-> open-addressing hash map, so placing, matching and cancelling never touch
-> the heap. Each version is benchmarked against the previous one below.
+> Status: **v3.1**. Price levels live in a flat per-tick array of 16-byte
+> levels, orders are 32-byte records in a pre-allocated pool linked by 32-bit
+> indices, and order lookup goes through a fixed-size open-addressing hash table
+> with 8-byte slots, so placing, matching and cancelling never touch the heap. Large arrays
+> use 2 MB pages where the OS allows. Each version is measured against the
+> previous one below, including with hardware counters.
 
 ## Features
 
@@ -153,51 +155,70 @@ Run-to-run variation is about ±10%, which is about the size of the v1 → v2
 change, so the per-operation differences above are the more reliable signal.
 Treat all of these as relative results, not absolute claims.
 
-### Hardware counters: v0 → v1 → v2 (Intel VTune)
+### Hardware counters: v0 → v3.1 (Intel VTune)
 
 Counted on the CPU's performance-monitoring unit (i7-12700H performance core)
-with Intel VTune. Each version is built from its own commit but with today's
-benchmark harness, so all three run identical code apart from the order book.
-All three produce the same checksum, so they match orders identically.
+with Intel VTune. Each version is built from its own source but with today's
+benchmark harness, so all five run identical code apart from the order book.
+All five produce the same checksum, so they match orders identically.
 
 VTune counts the whole process, so each version is profiled twice:
 `--profile` (generate 1.2M messages, build a fresh book, replay the stream; 10
-repetitions) and `--gen-only` (the same without any order operations). The
-difference, divided by the 12M operations, is the cost of the order book
-alone. Median of 3 interleaved runs; run-to-run spread is under 5% for almost
-every counter.
+repetitions) and `--gen-only` (the same, including reading every message, but
+without any order operations). The difference, divided by the 12M operations,
+is the cost of the order book alone. The process is pinned to one P-core
+*before* generating, so both runs count on the same core type (E-cores lack
+most cache events). Median of 3 interleaved runs.
 
-| per order operation | v0 | v1 | v2 | v0 → v2 |
-|---|---|---|---|---|
-| cycles | 427 | 144 | 94.5 | **−78%** |
-| instructions | 657 | 235 | 176 | −73% |
-| loads | 178 | 69.2 | 52.2 | −71% |
-| L1 load misses | 5.22 | 1.81 | 1.51 | **−71%** |
-| L2 load misses | 2.25 | 1.17 | 1.15 | **−49%** |
-| L3 load misses | 1.17 | 0.96 | 0.93 | −21% |
-| dTLB page walks | 0.69 | 1.06 | 1.05 | **+51%** |
-| branch mispredicts | 3.83 | 2.20 | 1.03 | −73% |
-| IPC | 1.54 | 1.63 | 1.86 | |
+| per order operation | v0 | v1 | v2 | v3 | v3.1 | v0 → v3.1 |
+|---|---|---|---|---|---|---|
+| cycles | 452 | 145 | 91.3 | 88.2 | 92.7 | **−79%** |
+| instructions | 654 | 222 | 165 | 171 | 178 | −73% |
+| loads | 173 | 64.2 | 47.2 | 51.0 | 52.1 | −70% |
+| L1 load misses | 5.10 | 1.48 | 1.15 | 1.12 | 1.11 | **−78%** |
+| L2 load misses | 2.26 | 1.11 | 1.08 | 1.08 | 1.11 | **−51%** |
+| L3 load misses | 1.52 | 0.97 | 0.96 | 0.91 | 0.89 | −41% † |
+| dTLB page walks | 0.90 | 1.07 | 1.06 | 1.03 | 0.98 | +9% † |
+| branch mispredicts | 4.01 | 2.22 | 1.03 | 1.02 | 1.04 | −74% |
+| IPC | 1.45 | 1.53 | 1.80 | 1.94 | 1.92 | |
+| L1 miss rate (of loads) | 2.95% | 2.31% | 2.45% | 2.19% | 2.14% | |
+
+Run-to-run spread is ≤ 7% for instructions, loads, L1/L2 misses and branch
+mispredicts, but 5–20% for cycles. † v0's L3 and TLB counts vary a lot between
+runs (29% and 46%), so those two v0 → v3.1 changes are rough. Differences
+between v2, v3 and v3.1 are all within the noise.
 
 **What the counters say:**
 - **v0 → v1 is the big step.** Replacing `unordered_map` (one heap node per
   order, pointer-chasing buckets, periodic rehash) with the pool plus
-  open-addressing map removes about two thirds of all instructions, loads and
-  cache misses.
-- **The L1 miss *rate* did not improve** (2.9% → 2.6% → 2.9% of loads). The 71%
-  drop in L1 misses per operation comes from doing 71% fewer loads, not from
-  each load hitting the cache more often. Less work, not better locality.
-- **The remaining misses are the expensive kind.** In v2, 76% of L1 misses also
-  miss L2 (up from 43% in v0), and about 0.9 per operation go all the way to
-  DRAM: cancel-by-id jumps to a random slot in a 32 MB id table and a random
-  order in a 64 MB pool. That is the next target (smaller `Order`, a more
-  compact id table, prefetching).
-- **The pre-allocated pool costs TLB reach** (+51% page walks): v1/v2 spread
-  orders over ~100 MB of address space where v0's heap kept only live nodes
-  together. 2 MB pages would remove most of these walks.
-- **v1 → v2 (flat price ladder)** mostly cut branch mispredicts (−53%) and
-  instructions (−25%). Tree traversal in `std::map` is branchy; an array index
+  open-addressing map removes about two thirds of all instructions and loads,
+  and 71% of L1 misses.
+- **Most of the L1 drop is doing less work, some is better locality.** Loads
+  fell 70%, L1 misses 78%; the miss rate improved from 2.95% to about 2.1%.
+- **v1 → v2 (flat price ladder)** mostly cut branch mispredicts (−54%) and
+  instructions (−26%). Tree traversal in `std::map` is branchy; an array index
   isn't.
+- **What's left is about one DRAM access per operation.** From v1 on, nearly
+  every L1 miss also misses L2 (93–99%) and most go to DRAM. These are
+  random accesses into the book's large structures: the id table, the order
+  pool, and a cancelled order's queue neighbours. There's no locality for
+  caches to exploit.
+- **v3 and v3.1 didn't move that number** (all changes within noise):
+  - v3 halved `Order` (64 → 32 B, 32-bit index links) and `PriceLevel`
+    (32 → 16 B).
+  - v3.1 halved the id table (16 → 8-byte slots: a 32-bit hash tag plus a pool
+    index, with the full id verified in the `Order`), taking it from 32 MB to
+    16 MB, under the 24 MB L3.
+  - Both halve memory use, but a random access costs one cache line whatever
+    the object size, and the hot data still doesn't fit in cache alongside
+    everything else.
+- **Measurement lessons along the way:**
+  - The process must be pinned before generating input, because E-cores can't
+    count most cache events.
+  - The baseline must also read the 38 MB input stream. Before that fix, about
+    0.3 L1 misses per operation from reading input were charged to the book.
+- Large pages are implemented (`huge_alloc.cpp`) but weren't active in these
+  runs: Windows needs the "Lock pages in memory" user right.
 
 Reproduce (Windows, VTune installed, elevated PowerShell for the collection):
 
@@ -482,8 +503,11 @@ LOB_SERVER=build/lob_server python -m unittest discover -s marketdata -v
 - [ ] Re-run the pipeline on Linux with isolated cores to separate OS jitter from engine latency
 - [x] TCP order-entry gateway: binary protocol, `lob_server`, C++/Python clients, round-trip benchmark
 - [x] Market-data feed plus Python WebSocket server streaming depth and trades, with conflation and a live page
-- [x] Hardware-counter profiling of v0/v1/v2 (Intel VTune; Linux `perf_event_open` script ready)
-- [ ] Attack the remaining DRAM misses on cancel (compact `Order`, smaller id table, prefetch) and TLB walks (2 MB pages)
+- [x] Hardware-counter profiling of v0–v3 (Intel VTune; Linux `perf_event_open` script ready)
+- [x] **v3**: 32-byte `Order` with index links, 16-byte `PriceLevel`, large-page allocator (half the memory; no measurable speedup)
+- [x] **v3.1**: 8-byte tagged-index id-table slots, 32 → 16 MB (half the memory; no measurable speedup)
+- [ ] Measure with large pages enabled (needs the "Lock pages in memory" right on Windows, or Linux)
+- [ ] Hide the remaining ~1 DRAM access per operation instead of shrinking it: prefetch the next command's id-table slot and order while processing the current one (the engine can look one command ahead in its input ring)
 
 ## Layout
 

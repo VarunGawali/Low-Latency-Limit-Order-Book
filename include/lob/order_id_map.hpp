@@ -2,98 +2,125 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
+#include "lob/huge_alloc.hpp"
+#include "lob/order.hpp"
 #include "lob/types.hpp"
 
 namespace lob {
 
-struct Order;
-
-// Fixed-capacity hash map OrderId -> Order*, using open addressing with
-// linear probing.
+// Fixed-capacity hash map OrderId -> pool index, using open addressing with
+// linear probing and 8-byte slots.
 //
 // Why not std::unordered_map? It allocates a heap node on every insert, chases
 // a pointer on every lookup, and occasionally rehashes the whole table (a
 // multi-millisecond stall with ~10^5 entries). This map:
 //   - allocates once; the table size is a power of two >= 2x max entries, so
 //     the load factor stays <= 0.5 and probe sequences stay short
-//   - stores {key, value} together, so a hit usually costs one cache line
 //   - erases with backward-shift deletion: no tombstones, so lookups don't slow
 //     down after millions of add/cancel cycles
 //
-// OrderId 0 is reserved as the empty-slot marker.
+// Why 8-byte slots (v3.1)? Hardware counters showed the table was the main
+// source of DRAM misses: sized for 1M orders it had 2M slots x 16 B = 32 MB,
+// bigger than the CPU's 24 MB L3, and every operation hits a random slot. A
+// slot is now {32-bit hash tag, 32-bit pool index}: 16 MB at the same capacity.
+// The full OrderId isn't stored. A lookup compares the tag first, then
+// confirms the id in the Order itself, which a cancel/modify reads next anyway.
+// The tag is the top 32 bits of the hash, and the slot's home position is
+// derived from those bits too, so deletion can relocate entries without ever
+// reading their orders.
+//
+// Requirement: while an id is in the map, orders[index].id must equal it
+// (insert after writing the Order; erase before reusing its slot).
 class OrderIdMap {
 public:
-    static constexpr OrderId kEmpty = 0;
+    static constexpr OrderId kEmpty = 0;  // reserved id: never stored
 
-    explicit OrderIdMap(std::size_t max_entries) {
-        std::size_t cap = 16;
-        unsigned bits = 4;
-        while (cap < max_entries * 2) {
-            cap <<= 1;
-            ++bits;
-        }
-        slots_.assign(cap, Slot{kEmpty, nullptr});
-        mask_ = cap - 1;
-        shift_ = 64 - bits;
-    }
+    // `orders` is the order pool's base pointer: indices refer into it.
+    OrderIdMap(std::size_t max_entries, const Order* orders)
+        : bits_(table_bits(max_entries)),
+          slots_(std::size_t{1} << bits_),  // all slots start empty (idx == kNil)
+          mask_(slots_.size() - 1),
+          tag_shift_(32 - bits_),
+          orders_(orders) {}
 
-    Order* find(OrderId id) const noexcept {
-        for (std::size_t i = home(id);; i = (i + 1) & mask_) {
-            const Slot& s = slots_[i];
-            if (s.key == id) return s.value;
-            if (s.key == kEmpty) return nullptr;
+    // Pool index of `id`, or kNil if absent.
+    OrderIdx find(OrderId id) const noexcept {
+        const std::uint32_t tag = tag_of(id);
+        for (std::size_t i = home_of(tag);; i = (i + 1) & mask_) {
+            const Slot s = slots_[i];
+            if (s.idx == kNil) return kNil;
+            if (s.tag == tag && orders_[s.idx].id == id) return s.idx;
         }
     }
 
-    // Precondition: id != kEmpty, id not already present, size() < max_entries.
-    void insert(OrderId id, Order* value) noexcept {
-        std::size_t i = home(id);
-        while (slots_[i].key != kEmpty) i = (i + 1) & mask_;
-        slots_[i] = Slot{id, value};
+    // Precondition: id not already present, size() < max_entries, and
+    // orders[idx].id == id.
+    void insert(OrderId id, OrderIdx idx) noexcept {
+        const std::uint32_t tag = tag_of(id);
+        std::size_t i = home_of(tag);
+        while (slots_[i].idx != kNil) i = (i + 1) & mask_;
+        slots_[i] = Slot{tag, idx};
         ++size_;
     }
 
     bool erase(OrderId id) noexcept {
-        std::size_t hole = home(id);
-        while (slots_[hole].key != id) {
-            if (slots_[hole].key == kEmpty) return false;
-            hole = (hole + 1) & mask_;
+        const std::uint32_t tag = tag_of(id);
+        std::size_t hole = home_of(tag);
+        for (;; hole = (hole + 1) & mask_) {
+            const Slot s = slots_[hole];
+            if (s.idx == kNil) return false;
+            if (s.tag == tag && orders_[s.idx].id == id) break;
         }
         // Backward-shift: walk the rest of the probe cluster and move back any
-        // entry whose home slot is not in (hole, j], so every remaining key is
-        // still reachable from its home without crossing an empty slot.
-        for (std::size_t j = (hole + 1) & mask_; slots_[j].key != kEmpty; j = (j + 1) & mask_) {
-            const std::size_t h = home(slots_[j].key);
+        // entry whose home slot is not in (hole, j], so every remaining entry is
+        // still reachable from its home without crossing an empty slot. Homes
+        // come from the stored tags, so no Order is read here.
+        for (std::size_t j = (hole + 1) & mask_; slots_[j].idx != kNil; j = (j + 1) & mask_) {
+            const std::size_t h = home_of(slots_[j].tag);
             const bool reachable_without_move = hole <= j ? (hole < h && h <= j) : (hole < h || h <= j);
             if (reachable_without_move) continue;
             slots_[hole] = slots_[j];
             hole = j;
         }
-        slots_[hole] = Slot{kEmpty, nullptr};
+        slots_[hole] = Slot{};
         --size_;
         return true;
     }
 
     std::size_t size() const noexcept { return size_; }
     std::size_t table_size() const noexcept { return slots_.size(); }
+    std::size_t table_bytes() const noexcept { return slots_.size() * sizeof(Slot); }
+    bool large_pages() const noexcept { return slots_.large_pages(); }
 
 private:
     struct Slot {
-        OrderId key;
-        Order*  value;
+        std::uint32_t tag = 0;
+        OrderIdx      idx = kNil;  // kNil = empty slot
     };
+    static_assert(sizeof(Slot) == 8);
 
-    // Fibonacci hashing: multiply by 2^64/phi and keep the top bits. Spreads
-    // sequential ids (the common case) evenly across the table.
-    std::size_t home(OrderId id) const noexcept {
-        return static_cast<std::size_t>((id * 0x9E3779B97F4A7C15ull) >> shift_);
+    // Smallest power of two >= 2x max_entries (min 16), as a bit count. The
+    // home index comes from the 32-bit tag, so tables are capped at 2^32 slots.
+    static unsigned table_bits(std::size_t max_entries) noexcept {
+        unsigned bits = 4;
+        while ((std::size_t{1} << bits) < max_entries * 2 && bits < 32) ++bits;
+        return bits;
     }
 
-    std::vector<Slot> slots_;
-    std::size_t mask_ = 0;
-    unsigned shift_ = 0;
+    // Fibonacci hashing: multiply by 2^64/phi. The top 32 bits are the tag, and
+    // the top `bits_` of those pick the home slot. Sequential ids (the common
+    // case) spread evenly across the table.
+    static std::uint32_t tag_of(OrderId id) noexcept {
+        return static_cast<std::uint32_t>((id * 0x9E3779B97F4A7C15ull) >> 32);
+    }
+    std::size_t home_of(std::uint32_t tag) const noexcept { return tag >> tag_shift_; }
+
+    unsigned bits_;
+    HugeArray<Slot> slots_;  // large pages when available (see huge_alloc.hpp)
+    std::size_t mask_;
+    unsigned tag_shift_;
+    const Order* orders_;
     std::size_t size_ = 0;
 };
 

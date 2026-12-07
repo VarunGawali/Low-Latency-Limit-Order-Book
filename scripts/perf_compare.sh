@@ -4,7 +4,8 @@
 #   scripts/perf_compare.sh [runs]          (default 5 runs per version)
 #
 # For each version (v0 = std::map + unordered_map, v1 = pool + open-addressing
-# map, v2 = flat price ladder), this exports that commit's order-book source,
+# map, v2 = flat price ladder, v3 = current: 32-byte orders, 8-byte id slots,
+# large pages), this exports that commit's order-book source (or the checkout),
 # compiles TODAY's benchmark harness against it (same workload, same timing,
 # same counters), runs it `runs` times, and prints the median of each counter
 # per operation.
@@ -25,10 +26,14 @@ ROOT="$(git rev-parse --show-toplevel)"
 WORK="${TMPDIR:-/tmp}/lob-perf-compare"
 cd "$ROOT"
 
-VERSIONS=(v0 v1 v2)
-declare -A COMMIT=([v0]=fb569f5 [v1]=278a758 [v2]=HEAD)
+VERSIONS=(v0 v1 v2 v3)
+# WORKTREE = the current checkout, including uncommitted changes.
+declare -A COMMIT=([v0]=fb569f5 [v1]=278a758 [v2]=0fb0429 [v3]=WORKTREE)
 # Constructor arguments per version (see LOB_BOOK_ARGS in bench/bench_order_book.cpp).
-declare -A BOOK_ARGS=([v0]="" [v1]="std::size_t{1} << 20" [v2]="__default__")
+declare -A BOOK_ARGS=([v0]="" [v1]="std::size_t{1} << 20" [v2]="__default__" [v3]="__default__")
+
+LIBS=()
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) LIBS+=(-ladvapi32) ;; esac  # large-page privilege calls
 
 if [[ -r /proc/sys/kernel/perf_event_paranoid ]]; then
     paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)
@@ -48,7 +53,11 @@ SUPPORT=(include/lob/timing.hpp include/lob/messages.hpp)  # added to old trees 
 for v in "${VERSIONS[@]}"; do
     dir="$WORK/$v"
     mkdir -p "$dir"
-    git archive "${COMMIT[$v]}" include src | tar -x -C "$dir"
+    if [[ "${COMMIT[$v]}" == WORKTREE ]]; then
+        cp -r include src "$dir/"
+    else
+        git archive "${COMMIT[$v]}" include src | tar -x -C "$dir"
+    fi
     mkdir -p "$dir/bench"
     for f in "${HARNESS[@]}"; do cp "$f" "$dir/bench/"; done
     for f in "${SUPPORT[@]}"; do [[ -e "$dir/$f" ]] || cp "$f" "$dir/$f"; done
@@ -57,10 +66,12 @@ for v in "${VERSIONS[@]}"; do
     if [[ "${BOOK_ARGS[$v]}" != "__default__" ]]; then
         defs+=("-DLOB_BOOK_ARGS=${BOOK_ARGS[$v]}")
     fi
+    srcs=("$dir/src/order_book.cpp")
+    [[ -e "$dir/src/huge_alloc.cpp" ]] && srcs+=("$dir/src/huge_alloc.cpp")  # v3+
     echo "building $v (${COMMIT[$v]})"
     # shellcheck disable=SC2086
     "$CXX" -std=c++20 $CXXFLAGS -DNDEBUG -I"$dir/include" -I"$dir/bench" "${defs[@]}" \
-        "$dir/bench/bench_order_book.cpp" "$dir/src/order_book.cpp" -o "$dir/lob_bench"
+        "$dir/bench/bench_order_book.cpp" "${srcs[@]}" -o "$dir/lob_bench" "${LIBS[@]}"
 done
 
 if [[ "${BUILD_ONLY:-0}" == 1 ]]; then

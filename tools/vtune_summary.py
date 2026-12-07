@@ -64,14 +64,23 @@ def main() -> None:
 
     print(f"Hardware events per order operation (median of {min(runs.values())}-{max(runs.values())} runs;"
           f" profile minus gen-only, {args.ops:,.0f} ops/run)\n")
-    print(f"{'event':<20}" + "".join(f"{v:>11}" for v in versions) + f"{first + '->' + last:>12}")
+    prev = versions[-2] if len(versions) >= 3 else None  # also show the latest step
+    header = f"{'event':<20}" + "".join(f"{v:>11}" for v in versions) + f"{first + '->' + last:>12}"
+    if prev:
+        header += f"{prev + '->' + last:>12}"
+    print(header)
+
+    def change(a: float | None, b: float | None) -> str:
+        return f"{(b - a) / a * 100:>+11.0f}%" if a and b is not None else f"{'':>12}"
+
     for ev, label in EVENTS:
         row = f"{label:<20}"
         for v in versions:
             x = med[v].get(ev)
             row += f"{x:>11.3f}" if x is not None else f"{'n/a':>11}"
-        a, b = med[first].get(ev), med[last].get(ev)
-        row += f"{(b - a) / a * 100:>+11.0f}%" if a and b is not None else ""
+        row += change(med[first].get(ev), med[last].get(ev))
+        if prev:
+            row += change(med[prev].get(ev), med[last].get(ev))
         print(row)
 
     def ratio(v: str, num: str, den: str) -> float | None:

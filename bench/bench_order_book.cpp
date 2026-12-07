@@ -51,6 +51,14 @@ double percentile(const std::vector<double>& sorted, double p) {
 
 }  // namespace
 
+// Older OrderBook versions (built by scripts/perf_compare.sh) have no
+// large_pages(); report "n/a" for them.
+template <class Book>
+const char* large_pages_status(const Book& b) {
+    if constexpr (requires { b.large_pages(); }) return b.large_pages() ? "yes" : "no";
+    else return "n/a";
+}
+
 // Profiling mode for external profilers (VTune, perf stat) that count the whole
 // process. Runs only what matters: generate the messages once, then for each
 // repetition build a fresh book and replay the stream through it. No latency
@@ -58,12 +66,27 @@ double percentile(const std::vector<double>& sorted, double p) {
 //   --profile          generation + book construction + all order operations
 //   --gen-only         identical, but skips the order operations
 // counts(--profile) - counts(--gen-only) = cost of the order operations alone.
+//
+// --gen-only still streams through every message (reading the same fields the
+// book would): the message array is ~38 MB, so reading it costs memory
+// traffic of its own, and the baseline must include it so the subtraction
+// leaves only the book's work.
+volatile std::uint64_t g_stream_sink = 0;
+
 int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
-    bench::pin_current_thread(2);
     std::uint64_t sink = 0;
+    const char* large = "n/a";
     for (int rep = 0; rep < reps; ++rep) {
         OrderBook book{LOB_BOOK_ARGS};
-        if (!gen_only) {
+        large = large_pages_status(book);
+        if (gen_only) {
+            std::uint64_t x = 0;
+            for (const Msg& m : msgs) {
+                x += m.id ^ static_cast<std::uint64_t>(m.price) ^ m.qty ^ static_cast<std::uint64_t>(m.op) ^
+                     static_cast<std::uint64_t>(m.side);
+            }
+            g_stream_sink = x;  // volatile store: the compiler can't drop the reads
+        } else {
             for (const Msg& m : msgs) {
                 ExecResult r;
                 switch (m.op) {
@@ -76,8 +99,8 @@ int run_profile(const std::vector<Msg>& msgs, int reps, bool gen_only) {
         }
         sink += book.order_count();
     }
-    std::printf("PROFILE mode=%s reps=%d ops=%zu checksum=%llu\n", gen_only ? "gen-only" : "full", reps,
-                gen_only ? std::size_t{0} : msgs.size() * static_cast<std::size_t>(reps),
+    std::printf("PROFILE mode=%s reps=%d ops=%zu large_pages=%s checksum=%llu\n", gen_only ? "gen-only" : "full",
+                reps, gen_only ? std::size_t{0} : msgs.size() * static_cast<std::size_t>(reps), large,
                 static_cast<unsigned long long>(sink));
     return 0;
 }
@@ -98,11 +121,15 @@ int main(int argc, char** argv) {
     const std::size_t samples = !pos.empty() ? std::strtoull(pos[0].c_str(), nullptr, 10) : 1'000'000;
     const std::string csv_path = pos.size() > 1 ? pos[1] : "latencies.csv";
 
+    // Pin BEFORE generating messages. On hybrid CPUs (P-cores + E-cores) an
+    // unpinned thread may generate on an E-core, whose counters lack most cache
+    // events, which would skew the profile-minus-gen-only subtraction.
+    const bool pinned = bench::pin_current_thread(2);
+
     std::printf("Generating %zu messages...\n", warmup + samples);
     const auto msgs = generate(warmup + samples, 42);
     if (profile) return run_profile(msgs, reps, gen_only);
 
-    const bool pinned = bench::pin_current_thread(2);
     const double ticks_per_ns = lob::timing::calibrate_ticks_per_ns();
 
     // Timer overhead: median of back-to-back reads, subtracted from samples.
@@ -198,8 +225,8 @@ int main(int argc, char** argv) {
         std::printf("\nHardware counters: unavailable on this platform/VM\n");
     }
 
-    std::printf("\nResting orders at end: %zu   (checksum %llu)\n", book.order_count(),
-                static_cast<unsigned long long>(sink));
+    std::printf("\nResting orders at end: %zu   (checksum %llu)   large pages: %s\n", book.order_count(),
+                static_cast<unsigned long long>(sink), large_pages_status(book));
     std::printf("Raw samples written to %s\n", csv_path.c_str());
     return 0;
 }
